@@ -1075,40 +1075,26 @@ AbstractFFTs.plan_inv(q::OrthoDCTPlan) =
 Base.show(io::IO, q::OrthoDCTPlan) = print(io, q.inverse ? "orthonormal inverse DCT (DCT-III) plan, " :
                                            "orthonormal DCT-II plan, ", join(size(q), "×"), ", dims ", q.region)
 
-# Scale the first slice along dimension `d` in place. Dense CPU `Array`s use a direct loop via
-# `dim_extent` (zero `SubArray` allocation and fully inferable when `d` is a runtime `Int`);
-# other `AbstractArray`s (such as GPU arrays) keep `selectdim` so the broadcast stays on-device.
-function _scale_first_slice!(y::Array{T,N}, d::Int, factor::R, divide::Bool) where {T,N,R}
-  1 <= d <= N || throw(ArgumentError("dimension d = $d out of range 1:$N"))
+# Apply `op(·, factor)` in place to the first slice of `y` along dimension `d`. A dense `Array`
+# takes a direct loop: `selectdim` with a runtime `d` is not inferable and allocates a view.
+# Other arrays (GPU) keep `selectdim`, so the broadcast stays on the device.
+function _scale_first_slice!(op::F, y::Array, d::Int, factor) where {F}
   sz = size(y)
-  sz[d] == 0 && throw(BoundsError(y, ntuple(k -> k == d ? 1 : Colon(), Val(N))))
+  sz[d] == 0 && return y
   inner, outer = dim_extent(sz, d)
   step = inner * sz[d]
-  if divide
-    for o in 0:(outer - 1)
-      base = o * step
-      @simd for i in 1:inner
-        @inbounds y[base + i] /= factor
-      end
-    end
-  else
-    for o in 0:(outer - 1)
-      base = o * step
-      @simd for i in 1:inner
-        @inbounds y[base + i] *= factor
-      end
+  for o in 0:outer-1
+    base = o * step
+    @simd for i in 1:inner
+      @inbounds y[base+i] = op(y[base+i], factor)
     end
   end
-  return y
+  y
 end
-
-function _scale_first_slice!(y::AbstractArray, d::Int, factor, divide::Bool)
-  if divide
-    selectdim(y, d, 1) ./= factor
-  else
-    selectdim(y, d, 1) .*= factor
-  end
-  return y
+function _scale_first_slice!(op::F, y::AbstractArray, d::Int, factor) where {F}
+  v = selectdim(y, d, 1)
+  v .= op.(v, factor)
+  y
 end
 
 function Base.:*(q::OrthoDCTPlan{T}, x::AbstractArray) where {T}
@@ -1117,7 +1103,7 @@ function Base.:*(q::OrthoDCTPlan{T}, x::AbstractArray) where {T}
   if q.inverse
     y = copyto!(similar(x, T), x)   # stays on its device
     for d in q.region
-      _scale_first_slice!(y, d, s2, false)
+      _scale_first_slice!(*, y, d, s2)
       y .*= inv(sqrt(R(2size(y, d))))
     end
     q.p * y
@@ -1125,7 +1111,7 @@ function Base.:*(q::OrthoDCTPlan{T}, x::AbstractArray) where {T}
     y = q.p * x
     for d in q.region
       y .*= inv(sqrt(R(2size(y, d))))
-      _scale_first_slice!(y, d, s2, true)
+      _scale_first_slice!(/, y, d, s2)
     end
     y
   end

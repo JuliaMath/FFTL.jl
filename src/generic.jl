@@ -233,8 +233,6 @@ function GRPlan{T}(sz::NTuple{N,Int}, d::Int, region, ::Val{S}) where {T,N,S}
   E = S < 0 ? T : Complex{T}
   GRPlan{E,T,N,S}(sz, d, reg, GLine{T}(d, S), rest)
 end
-GRPlan{T}(sz::NTuple{N,Int}, d::Int, region, σ::Int) where {T,N} =
-  σ < 0 ? GRPlan{T}(sz, d, region, Val(-1)) : GRPlan{T}(sz, d, region, Val(1))
 
 Base.size(p::GRPlan) = p.sz
 Base.ndims(::GRPlan{E,T,N,S}) where {E,T,N,S} = N
