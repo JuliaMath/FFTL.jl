@@ -190,3 +190,38 @@ exe_r2r!(p, y, x) = GC.@preserve x y FFTL.execute_r2r!(p, pointer(y), pointer(x)
     @test (@inferred mul!(y, pi_, x)) === y
   end
 end
+
+@testset "inference, generic plans (BigFloat) and OrthoDCTPlan" begin
+  let x = BigFloat.(randn(6, 5))
+    pf = @inferred FFTL.plan_rfft(x)
+    X = @inferred pf * x
+    @test X isa Matrix{Complex{BigFloat}}
+    pb = @inferred FFTL.plan_brfft(X, size(x, 1))
+    y = @inferred pb * X
+    @test y isa Matrix{BigFloat}
+    pinv_f = @inferred inv(pf)
+    y2 = @inferred pinv_f * X
+    @test y2 isa Matrix{BigFloat}
+    @test isapprox(y2, x; rtol = 1e-30)
+    pinv_b = @inferred inv(pb)
+    X2 = @inferred pinv_b * y
+    @test X2 isa Matrix{Complex{BigFloat}}
+  end
+  let z = Complex{BigFloat}.(randn(ComplexF64, 4, 5))
+    pg = @inferred FFTL.plan_fft(z)
+    Z = @inferred pg * z
+    @test Z isa Matrix{Complex{BigFloat}}
+  end
+  for T in (Float64, Float32)
+    let x = randn(T, 8, 6)
+      p = FFTL.plan_dct(x)
+      y = @inferred p * x
+      @test y isa Matrix{T}
+      pi_ = FFTL.plan_idct(y)
+      x2 = @inferred pi_ * y
+      @test x2 isa Matrix{T}
+      @test isapprox(x2, x; rtol = sqrt(eps(T)))
+    end
+  end
+end
+

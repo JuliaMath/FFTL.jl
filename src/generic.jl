@@ -137,7 +137,7 @@ end
 # the lines of dimension d of A (column major), each transformed by f!(line)
 function each_generic_line!(f!::F, A::AbstractArray, d::Int) where {F}
   sz = size(A); n = sz[d]
-  S = prod(sz[1:d-1]; init = 1); outer = prod(sz[d+1:end]; init = 1)
+  S, outer = dim_extent(sz, d)
   line = Vector{eltype(A)}(undef, n)
   v = vec(A)
   for o in 0:outer-1, i in 0:S-1
@@ -207,70 +207,79 @@ AbstractFFTs.plan_inv(p::GPlan{T}) where {T} =
 # --- real input and output ----------------------------------------------------------
 
 """
-    GRPlan{T,N}
+    GRPlan{E,T,N,S}
 
-r2c (`σ = -1`, real input of size `sz`) or unnormalised c2r (`σ = +1`, half spectrum of size
-`sz`, real output of length `d` along the first dimension of the region) for a generic `T`.
+r2c (`S = -1`, `E = T`, real input of size `sz`) or unnormalised c2r (`S = +1`, `E = Complex{T}`,
+half spectrum of size `sz`, real output of length `d` along the first dimension of the region)
+for a generic `T`.
 """
-mutable struct GRPlan{T,N} <: AbstractFFTs.Plan{T}
+mutable struct GRPlan{E,T,N,S} <: AbstractFFTs.Plan{E}
   sz::NTuple{N,Int}
   d::Int
   region::Vector{Int}
-  σ::Int
   line::GLine{T}                    # complex DFT of length d along region[1]
   rest::Union{Nothing,GPlan{T,N}}   # the other dimensions, on the half spectrum
   pinv::AbstractFFTs.Plan
-  GRPlan{T,N}(sz, d, region, σ, line, rest) where {T,N} = new{T,N}(sz, d, region, σ, line, rest)
+  GRPlan{E,T,N,S}(sz, d, region, line, rest) where {E,T,N,S} = new{E,T,N,S}(sz, d, region, line, rest)
 end
 
-function GRPlan{T}(sz::NTuple{N,Int}, d::Int, region, σ::Int) where {T,N}
+function GRPlan{T}(sz::NTuple{N,Int}, d::Int, region, ::Val{S}) where {T,N,S}
+  S === -1 || S === 1 || throw(ArgumentError("sign S must be -1 or 1, got $S"))
   reg = realregion(region, N)
   isempty(reg) && throw(ArgumentError("a real transform needs at least one dimension"))
-  hsz = σ < 0 ? Base.setindex(sz, nhalf(sz[reg[1]]), reg[1]) : sz
-  σ > 0 && nhalf(d) != sz[reg[1]] && throw(DimensionMismatch("half spectrum of length $(sz[reg[1]]) does not fit length $d"))
-  rest = length(reg) > 1 ? GPlan{T}(hsz, reg[2:end], σ) : nothing
-  GRPlan{T,N}(sz, d, reg, σ, GLine{T}(d, σ), rest)
+  hsz = S < 0 ? Base.setindex(sz, nhalf(sz[reg[1]]), reg[1]) : sz
+  S > 0 && nhalf(d) != sz[reg[1]] && throw(DimensionMismatch("half spectrum of length $(sz[reg[1]]) does not fit length $d"))
+  rest = length(reg) > 1 ? GPlan{T}(hsz, reg[2:end], S) : nothing
+  E = S < 0 ? T : Complex{T}
+  GRPlan{E,T,N,S}(sz, d, reg, GLine{T}(d, S), rest)
 end
+GRPlan{T}(sz::NTuple{N,Int}, d::Int, region, σ::Int) where {T,N} =
+  σ < 0 ? GRPlan{T}(sz, d, region, Val(-1)) : GRPlan{T}(sz, d, region, Val(1))
 
 Base.size(p::GRPlan) = p.sz
-Base.ndims(::GRPlan{T,N}) where {T,N} = N
+Base.ndims(::GRPlan{E,T,N,S}) where {E,T,N,S} = N
 LinearAlgebra.mul!(y::AbstractArray, p::GRPlan, x::AbstractArray) = copyto!(y, p * x)
 AbstractFFTs.fftdims(p::GRPlan) = Tuple(p.region)
-AbstractFFTs.output_size(p::GRPlan) =
-  Base.setindex(p.sz, p.σ < 0 ? nhalf(p.sz[p.region[1]]) : p.d, p.region[1])
+AbstractFFTs.output_size(p::GRPlan{E,T,N,S}) where {E,T,N,S} =
+  Base.setindex(p.sz, S < 0 ? nhalf(p.sz[p.region[1]]) : p.d, p.region[1])
 
-function Base.:*(p::GRPlan{T,N}, x::AbstractArray{<:Number,N}) where {T,N}
+function Base.:*(p::GRPlan{T,T,N,-1}, x::AbstractArray{<:Number,N})::Array{Complex{T},N} where {T,N}
+  size(x) == p.sz || throw(DimensionMismatch("plan for size $(p.sz)"))
+  d1 = p.region[1]; n = p.d; h = nhalf(n); L = p.line
+  out = Vector{Complex{T}}(undef, n)
+  A = Array{Complex{T},N}(x)
+  each_generic_line!(A, d1) do line
+    dft!(out, line, L); copyto!(line, out)
+  end
+  Y = A[ntuple(i -> i == d1 ? (1:h) : (:), Val(N))...]
+  p.rest === nothing ? Y : apply_generic!(Y, p.rest)
+end
+
+function Base.:*(p::GRPlan{Complex{T},T,N,1}, x::AbstractArray{<:Number,N})::Array{T,N} where {T,N}
   size(x) == p.sz || throw(DimensionMismatch("plan for size $(p.sz)"))
   d1 = p.region[1]; n = p.d; h = nhalf(n); L = p.line
   out = Vector{Complex{T}}(undef, n); full = Vector{Complex{T}}(undef, n)
-  if p.σ < 0
-    A = Array{Complex{T},N}(x)
-    each_generic_line!(A, d1) do line
-      dft!(out, line, L); copyto!(line, out)
+  Y = Array{Complex{T},N}(x)
+  p.rest === nothing || apply_generic!(Y, p.rest)
+  Rc = zeros(Complex{T}, AbstractFFTs.output_size(p))   # BigFloat arrays must not hold #undef
+  Rc[ntuple(i -> i == d1 ? (1:h) : (:), Val(N))...] = Y
+  each_generic_line!(Rc, d1) do line
+    # the full spectrum of a real line from its half; X_0 and X_(n/2) are real
+    full[1] = Complex{T}(real(line[1]))
+    for k in 1:n-1
+      full[k+1] = k < h ? line[k+1] : conj(line[n-k+1])
     end
-    Y = A[ntuple(i -> i == d1 ? (1:h) : (:), N)...]
-    p.rest === nothing ? Y : apply_generic!(Y, p.rest)
-  else
-    Y = Array{Complex{T},N}(x)
-    p.rest === nothing || apply_generic!(Y, p.rest)
-    Rc = zeros(Complex{T}, AbstractFFTs.output_size(p))   # BigFloat arrays must not hold #undef
-    Rc[ntuple(i -> i == d1 ? (1:h) : (:), N)...] = Y
-    each_generic_line!(Rc, d1) do line
-      # the full spectrum of a real line from its half; X_0 and X_(n/2) are real
-      full[1] = Complex{T}(real(line[1]))
-      for k in 1:n-1
-        full[k+1] = k < h ? line[k+1] : conj(line[n-k+1])
-      end
-      iseven(n) && (full[n÷2+1] = Complex{T}(real(line[n÷2+1])))
-      dft!(out, full, L); copyto!(line, out)
-    end
-    real.(Rc)
+    iseven(n) && (full[n÷2+1] = Complex{T}(real(line[n÷2+1])))
+    dft!(out, full, L); copyto!(line, out)
   end
+  real.(Rc)
 end
 
-AbstractFFTs.plan_inv(p::GRPlan{T}) where {T} = p.σ < 0 ?
-  AbstractFFTs.ScaledPlan(GRPlan{T}(AbstractFFTs.output_size(p), p.d, p.region, 1), AbstractFFTs.normalization(T, p.sz, p.region)) :
-  AbstractFFTs.ScaledPlan(GRPlan{T}(AbstractFFTs.output_size(p), p.d, p.region, -1),
+AbstractFFTs.plan_inv(p::GRPlan{T,T,N,-1}) where {T,N} =
+  AbstractFFTs.ScaledPlan(GRPlan{T}(AbstractFFTs.output_size(p), p.d, p.region, Val(1)),
+                          AbstractFFTs.normalization(T, p.sz, p.region))
+AbstractFFTs.plan_inv(p::GRPlan{Complex{T},T,N,1}) where {T,N} =
+  AbstractFFTs.ScaledPlan(GRPlan{T}(AbstractFFTs.output_size(p), p.d, p.region, Val(-1)),
                           AbstractFFTs.normalization(T, AbstractFFTs.output_size(p), p.region))
 
 # --- real-to-real ---------------------------------------------------------------

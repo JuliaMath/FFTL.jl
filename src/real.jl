@@ -564,12 +564,12 @@ Keywords as for [`plan_fft`](@ref).
 """
 function plan_rfft(x::AbstractArray, region = 1:ndims(x); threads = nothing, num_threads = nothing,
                    flags = nothing, timelimit = nothing, kw...)
-  generic_float(elreal(x)) && return GRPlan{elreal(x)}(size(x), size(x, first(region)), region, -1)
+  generic_float(elreal(x)) && return GRPlan{elreal(x)}(size(x), size(x, first(region)), region, Val(-1))
   RFFTLPlan{realtype(x)}(size(x), region; threads = planthreads(threads, num_threads), kw...)
 end
 function plan_brfft(X::AbstractArray, d::Integer, region = 1:ndims(X); threads = nothing, num_threads = nothing,
                     flags = nothing, timelimit = nothing, kw...)
-  generic_float(elreal(X)) && return GRPlan{elreal(X)}(size(X), Int(d), region, 1)
+  generic_float(elreal(X)) && return GRPlan{elreal(X)}(size(X), Int(d), region, Val(1))
   BRFFTLPlan{realtype(X)}(size(X), Int(d), region; threads = planthreads(threads, num_threads), kw...)
 end
 function plan_irfft(X::AbstractArray, d::Integer, region = 1:ndims(X); kw...)
