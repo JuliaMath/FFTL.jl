@@ -46,6 +46,29 @@ using KernelAbstractions
     @test_throws DimensionMismatch mul!(y, pf, x, sc[1:FFTL.scratch_size(pf)-1])
   end
   @test length(FFTL.plan_ka(be, T, (16, 9, 5), -1).bufs) == 1
+  # in place (InplacePlan): the plans write an output array made at the first call and reused,
+  # also through the scaled inverse
+  for (dims, region) in (((1000,), 1:1), ((47,), 1:1), ((8, 37), 2:2))
+    x = rand(Complex{T}, dims)
+    q = FFTL.InplacePlan(FFTL.plan_ka(be, T, dims, -1; region))
+    z = copy(x); @test (@inferred q * z) === z; KernelAbstractions.synchronize(be)
+    @test relerr(z, dftn(x, region)) < tol(T)
+    out = q.out
+    @test out isa Array{Complex{T}} && size(out) == dims
+    z2 = copy(x); q * z2; KernelAbstractions.synchronize(be)
+    @test q.out === out && z2 == z
+    qi = inv(q); qi * z; qi * z2; KernelAbstractions.synchronize(be)
+    @test relerr(z, x) < tol(T) && z2 == z && qi.out isa Array{Complex{T}}
+  end
+  # the same for a real-to-real plan
+  r = rand(T, 40); q = FFTL.InplacePlan(FFTL.plan_ka_r2r(be, T, (40,), (FFTL.REDFT10,)))
+  z = copy(r); @test q * z === z; KernelAbstractions.synchronize(be)
+  @test relerr(z, FFTL.r2r(r, FFTL.REDFT10)) < tol(T) && q.out isa Vector{T}
+  # CPU plans keep no output array: in place or through a new array per call
+  for b in (rand(Complex{T}, 16), Complex{BigFloat}.(rand(Complex{T}, 16)))
+    q = FFTL.plan_fft!(b); q * b
+    @test q.out === nothing
+  end
   # r2c and c2r without own buffers, one scratch for both
   for (dims, region) in (((1000,), 1:1), ((37,), 1:1), ((16, 30), 1:2), ((15, 8), 1:2), ((8, 47, 5), 2:3))
     x = rand(T, dims)

@@ -1587,4 +1587,11 @@ end
 
 include("ka_real.jl")
 
+# In-place plans (FFTL.InplacePlan) of these plans, which run out of place only: the output array
+# is kept in the in-place plan instead of a new device array per call (FFTL.inplace_reuse!)
+FFTL.inplace!(p::Union{KAPlan{T},AbstractFFTs.ScaledPlan{<:Any,<:KAPlan{T}}}, x::AbstractArray{Complex{T}},
+              q::FFTL.InplacePlan) where {T} = FFTL.inplace_reuse!(p, x, q)
+FFTL.inplace!(p::Union{KAR2RPlan{T},AbstractFFTs.ScaledPlan{<:Any,<:KAR2RPlan{T}}}, x::AbstractArray{T},
+              q::FFTL.InplacePlan) where {T} = FFTL.inplace_reuse!(p, x, q)
+
 end

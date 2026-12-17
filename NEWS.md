@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- In-place plans of GPU arrays (`plan_fft!`, `plan_bfft!`, `plan_ifft!`, and `plan_r2r!` of real
+  arrays) keep their output array from the first call on, instead of a new device array per call:
+  0.33 to 0.70 of the time on an Apple M4 Max (`Float32`, 64³ to 4096², 2²⁰; 4096 points a tie).
+  The kept array has the size of the input (the inverse plan keeps its own), and as with the
+  plans' own buffers, one such plan should not run on two tasks at once. CPU plans and
+  `plan_dct!`, `plan_idct!` are unchanged.
 - Fixed: GPU plans whose intermediate arrays take the padded layout (on Apple GPUs beyond 5/6 of
   the system level cache, or from half of it with a power-of-two stride; or with `pad > 0`) and
   that run Bluestein's or Rader's algorithm in one kernel along a dimension failed with

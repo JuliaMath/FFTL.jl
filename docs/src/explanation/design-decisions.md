@@ -730,6 +730,44 @@ suits fixed selections (one per plan) and not selections that change from call t
 **Not done.** `lines` works with complex plans along one dimension; real and real-to-real plans
 and in-place transforms (`mul!(x, p, x)`) are not covered. The r2r plans keep their own buffers.
 
+## GPU: in-place plans keep their output array
+
+**Decision (2026-12-17).** `InplacePlan` of a GPU plan (KernelAbstractions: `KAPlan`, `KAR2RPlan`
+and their scaled inverses) keeps the output array that it makes at its first call and writes it
+with `mul!`, then copies it back into `x`. It makes a new one when `x` changes its type or size;
+an `x` whose type `similar` does not return (a view, a reshaped array) gets a new one per call,
+as before.
+The other plans are unchanged: the complex and real-to-real CPU plans of strided arrays run with
+`y === x`, and the generic ones make a new array per call (`copyto!(x, p * x)`), so an in-place CPU
+plan may still run on several tasks at once.
+
+**Why.** The GPU plans run out of place only, and `copyto!(x, p * x)` allocates a device array per
+call, which can cost more than the transform. Interleaved A/B on the Apple M4 Max GPU, `Float32`,
+under the protocol of [Performance](@ref "Benchmark protocol") (one process per variant, four
+rounds in rotated order, A/A for both variants; timing as `bench/harness/gpu.jl`, after one second
+of the same transform), ms:
+
+| size | new array per call | kept array | kept / new | A/A (new, kept) | out of place |
+|---|---|---|---|---|---|
+| 129×257×257, dim 2 | 1.88 | 0.756 | 0.40 | 1.00, 1.00 | 0.305 |
+| 256³ | 5.41 | 3.06 | 0.57 | 1.01, 1.01 | 2.33 |
+| 128³ | 1.43 | 0.476 | 0.33 | 1.01, 0.99 | 0.113 |
+| 64³ | 0.291 | 0.203 | 0.70 | 1.00, 0.99 | 0.017 |
+| 1024² | 0.742 | 0.307 | 0.41 | 1.03, 0.98 | 0.051 |
+| 4096² | 4.67 | 2.45 | 0.52 | 1.00, 1.00 | 1.75 |
+| 2²⁰ | 0.731 | 0.317 | 0.43 | 0.98, 0.99 | 0.058 |
+| 4096 | 0.112 | 0.121 | 1.08 | 1.01, 0.88 | 0.005 |
+
+4096 points are a tie (inside the A/A band of the kept array). The out-of-place column is
+`mul!(y, p, x)` into an array the caller keeps.
+
+**Not done.** A small in-place transform takes 0.12 ms against 0.005 ms out of place (4096
+points); the difference is presumably the copy back into `x` (not measured separately). Running
+the last pass of the plan into `x`, from its own buffers, would remove it. `plan_dct!` and
+`plan_idct!` (`OrthoDCTPlan`) and `plan_r2r!` of complex GPU arrays still make a new array per
+call. The kept array costs device memory of the array's size per in-place plan, and as much again
+for its inverse.
+
 ## Scope
 ## GPU: padded intermediates from half the system level cache (Apple)
 
