@@ -1351,7 +1351,11 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
     L = sp.E * (sp.M ÷ sp.R) * sizeof(Complex{T}); S = sp.E * sp.s * sizeof(Complex{T})
     max(L, S) >= 256 << 10 && min(L, S) >= 32 << 10
   end
-  padded = [pad > 0 && specs[i].dst in (:a, :b) && (bigstride(specs[i]) || bigstride(specs[i+1])) for i in 1:length(specs)-1]
+  # Kernels with ragged lanes (one-kernel Bluestein, Rader) address the plain layout only
+  # (pass_kernel asserts it): the arrays they read or write stay unpadded.
+  ragged(sp) = get(sp, :ragged, false)
+  padded = [pad > 0 && specs[i].dst in (:a, :b) && !ragged(specs[i]) && !ragged(specs[i+1]) &&
+            (bigstride(specs[i]) || bigstride(specs[i+1])) for i in 1:length(specs)-1]
   push!(padded, false)
   lay(p) = p ? (dims[1], pad) : (1, 0)
   # y holds intermediate results too, where they are complex values of the plain layout: going
