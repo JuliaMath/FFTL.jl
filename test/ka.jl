@@ -212,3 +212,157 @@ end
   @test relerr(FFTL.plan_ka(be, Float64, size(c), -1; pad = 64) * c, FFTL.fft(c)) < tol(Float64)
 end
 
+
+include("doubleword.jl")
+
+# A floating-point type the GPU plans reject: no conversion from BigFloat for the tables
+struct NoBigFloat <: AbstractFloat
+  x::Float64
+  NoBigFloat(x::Float64) = new(x)
+end
+# and one without precision(T), which sets the precision of the tables
+struct NoPrecision <: AbstractFloat
+  x::Float64
+end
+NoPrecision(x::BigFloat) = NoPrecision(Float64(x))
+
+# literal numbers of generated code
+literals(ex::Expr) = reduce(vcat, (literals(a) for a in ex.args); init = Any[])
+literals(x::Number) = Any[x]
+literals(x) = Any[]
+
+# Another floating-point element type (FFTL.generic_float), as GPUs without Float64 use with
+# double-word types built from Float32: here DW, two Float64 (about 106 bits). The twiddle tables
+# and the codelet constants are computed in BigFloat, so the errors are near the type's own eps
+# (~1e-32) rather than Float64's (~1e-16). Lengths that take Rader's algorithm in Float32 and
+# Float64 (37, 101) take Bluestein's.
+@testset "KernelAbstractions plans of another element type (CPU backend)" begin
+  be = KernelAbstractions.CPU()
+  dtol = 1e-29
+  setprecision(BigFloat, 128) do
+    rdw(dims) = [DW(rand(BigFloat) - 0.5) for _ in CartesianIndices(dims)]
+    # prime codelets (11, 13, 31), Bluestein in one pass (37, 101) and in several (4099), passes
+    # (124 = [4, 31]: a radix-31 stage next to another one takes DW's own operations, see
+    # LIMB_MAX_RADIX)
+    # (two passes, 2^13, and Bluestein in several passes, 4099, in the full lists only)
+    for (dims, region) in pick((((64,), 1:1), ((11,), 1:1), ((13,), 1:1), ((31,), 1:1), ((124,), 1:1), ((1000,), 1:1), ((2^13,), 1:1),
+                                ((37,), 1:1), ((101,), 1:1), ((4099,), 1:1), ((12, 10), 1:2), ((16, 9, 5), 1:3),
+                                ((8, 37), 2:2), ((6, 7, 8), 2:3)),
+                               (((64,), 1:1), ((11,), 1:1), ((13,), 1:1), ((31,), 1:1), ((124,), 1:1), ((1000,), 1:1),
+                                ((37,), 1:1), ((101,), 1:1), ((12, 10), 1:2), ((16, 9, 5), 1:3), ((8, 37), 2:2), ((6, 7, 8), 2:3)))
+      x = complex.(rdw(dims), rdw(dims))
+      # limb arithmetic (DW implements FFTL.double_word) and DW's own operations (in the quick
+      # lists for two sizes only)
+      for limbs in (FULL || dims in ((124,), (12, 10)) ? (true, false) : (true,))
+        p = FFTL.plan_ka(be, DW, dims, -1; region, limbs)
+        y = p * x; KernelAbstractions.synchronize(be)
+        @test relerr(dwbig.(y), FFTL.fft(dwbig.(x), region)) < dtol
+        z = FFTL.plan_ka(be, DW, dims, 1; region, limbs) * y; KernelAbstractions.synchronize(be)
+        @test relerr(dwbig.(z), prod(dims[d] for d in region) .* dwbig.(x)) < dtol
+      end
+      z = inv(FFTL.plan_ka(be, DW, dims, -1; region)) * x; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(z), FFTL.ifft(dwbig.(x), region)) < dtol
+    end
+    for (dims, region) in (((1000,), 1:1), ((37,), 1:1), ((64,), 1:1), ((16, 30), 1:2), ((15, 8), 1:2))
+      r = rdw(dims)
+      Y = FFTL.plan_ka_rfft(be, DW, dims; region) * r; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(Y), FFTL.rfft(dwbig.(r), region)) < dtol
+      s = FFTL.plan_ka_brfft(be, DW, dims; region) * Y; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(s), prod(dims[d] for d in region) .* dwbig.(r)) < dtol
+    end
+    # the real-to-real paths: even DCT/DST-II and -III in the DFT's passes, odd DCT-II packed,
+    # DCT/DST-IV, DCT-I and DST-I, two kinds in 2-D
+    for (kinds, dims) in (((FFTL.REDFT10,), (40,)), ((FFTL.REDFT01,), (40,)), ((FFTL.RODFT10,), (40,)),
+                          ((FFTL.RODFT01,), (40,)), ((FFTL.REDFT10,), (33,)), ((FFTL.REDFT11,), (32,)),
+                          ((FFTL.RODFT11,), (32,)), ((FFTL.REDFT00,), (38,)), ((FFTL.RODFT00,), (36,)),
+                          ((FFTL.REDFT10, FFTL.RODFT01), (12, 10)))
+      r = rdw(dims)
+      y = FFTL.plan_ka_r2r(be, DW, dims, kinds) * r; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(y), FFTL.r2r(dwbig.(r), kinds)) < dtol
+    end
+  end
+  # rules of these types: local chains of radix ≤ 4 (Float32 and Float64 keep lradix's), tables
+  # from double-Float64 roots for types of at most 106 bits (DW), within a few units of 2^-106
+  KAX = Base.get_extension(FFTL, :FFTLKernelAbstractionsExt)
+  @test KAX.lradix_max(DW) == 4 && KAX.lradix_max(Float32) == KAX.lradix_max(Float64) == 16
+  @test maximum(KAX.local_radices(256, false, KAX.lradix_max(DW))) == 4
+  @test KAX.local_radices(256) == KAX.local_radices(256, false, 16) == [16, 16]
+  # several-word types: no radix 9; radix 2 for 5-smooth lengths with a 5 and a power-of-two part ≥ 8
+  g = KAX.lradix_max(DW)
+  @test KAX.local_radices(160, false, g) == [2, 2, 2, 2, 2, 5]
+  @test KAX.local_radices(112, false, g) == [4, 4, 7]
+  @test KAX.local_radices(100, false, g) == [4, 5, 5]
+  @test KAX.local_radices(96, false, g) == [4, 4, 2, 3]
+  @test KAX.local_radices(72, false, g) == [4, 2, 3, 3]
+  @test KAX.local_radices(45, false, g) == [3, 3, 5]
+  @test KAX.local_radices(72) == [8, 9] && KAX.local_radices(160) == [16, 2, 5]   # native types unchanged
+  @test KAX.ddtables(DW) && !KAX.ddtables(Float64) && !KAX.ddtables(BigFloat)
+  # the double-word trait: opt-in per type; limb arithmetic only for types that implement it
+  @test FFTL.double_word(DW) === Float64 && FFTL.double_word(Float64) === nothing && FFTL.double_word(BigFloat) === nothing
+  @test FFTL.dw_limbs(DW(1.0, 2.0^-60)) == (1.0, 2.0^-60) && FFTL.dw_value(DW, 1.0, 2.0^-60) == DW(1.0, 2.0^-60)
+  @test_throws ArgumentError FFTL.plan_ka(be, Float64, (8,), -1; limbs = true)
+  # a plan's kernels are named for their arithmetic: limb kernels by default for DW
+  limbnames(p) = [occursin("_limbs", string(st[1].f)) for st in p.steps]
+  @test all(limbnames(FFTL.plan_ka(be, DW, (64, 12), -1))) && !any(limbnames(FFTL.plan_ka(be, DW, (64, 12), -1; limbs = false)))
+  # passes within the workgroup memory of larger values (24-byte complex values on 32 KB: 1365)
+  l24 = KAX.Limits(1365, 1365, 1024, 48 << 20, 4)
+  for e in 11:24
+    @test maximum(KAX.default_passes(1 << e, :apple, l24)) <= 1365
+    @test maximum(KAX.dim_passes(1 << e, 64, 64 << e; lim = l24)) <= 1365
+  end
+  setprecision(BigFloat, 256) do
+    for (a, b) in ((0, 7), (-3, 7), (5, 1000), (-123457, 1 << 21), (999_999, 1_000_003))
+      z = KAX.dd_cpi(a, b)
+      @test abs(Complex(BigFloat(z.re.hi) + z.re.lo, BigFloat(z.im.hi) + z.im.lo) - cispi(big(a) / b)) < 4e-32
+    end
+  end
+  # codelet constants in the number type asked for: Float64 by default, BigFloat for these types
+  stmts, = FFTL.codelet(16, -1)
+  @test all(x -> x isa Float64, filter(x -> x isa AbstractFloat, literals(Expr(:block, stmts...))))
+  setprecision(BigFloat, 256) do
+    stmts, = FFTL.codelet(16, -1, BigFloat)
+    lits = filter(x -> x isa AbstractFloat, literals(Expr(:block, stmts...)))
+    @test !isempty(lits) && all(x -> x isa BigFloat && precision(x) == 256, lits)
+    stmts, = FFTL.codelet(13, 1, BigFloat)
+    @test all(x -> x isa BigFloat, filter(x -> x isa AbstractFloat, literals(Expr(:block, stmts...))))
+  end
+  # isbits floating-point types with a conversion from BigFloat and precision(T) only; Float16
+  # excluded (as on the CPU)
+  @test_throws ArgumentError FFTL.plan_ka(be, Float16, (8,), -1)
+  @test_throws ArgumentError FFTL.plan_ka(be, BigFloat, (8,), -1)
+  @test_throws ArgumentError FFTL.plan_ka(be, NoBigFloat, (8,), -1)
+  @test_throws ArgumentError FFTL.plan_ka(be, NoPrecision, (8,), -1)
+end
+
+using MultiFloats
+
+# The double-word trait of MultiFloats.jl's two-limb types (package extension FFTLMultiFloatsExt):
+# limbs out and back unchanged, and plans of Float64x2 (105 bits) and Float32x2 (limbs of Float32)
+# against BigFloat
+@testset "KernelAbstractions plans of MultiFloats types (CPU backend)" begin
+  be = KernelAbstractions.CPU()
+  @test FFTL.double_word(Float32x2) === Float32 && FFTL.double_word(Float64x2) === Float64
+  @test FFTL.double_word(Float32x3) === nothing
+  for T in (Float32x2, Float64x2)
+    x = T(big(2) / 3)
+    @test FFTL.dw_value(T, FFTL.dw_limbs(x)...) === x && sum(BigFloat, FFTL.dw_limbs(x)) == BigFloat(x)
+  end
+  setprecision(BigFloat, 128) do
+    for (dims, region) in (((60,), 1:1), ((16, 9), 1:2))
+      x = [Complex{Float64x2}(complex(rand(BigFloat) - 0.5, rand(BigFloat) - 0.5)) for _ in CartesianIndices(dims)]
+      p = FFTL.plan_ka(be, Float64x2, dims, -1; region)
+      @test all(st -> occursin("_limbs", string(st[1].f)), p.steps)
+      y = p * x; KernelAbstractions.synchronize(be)
+      @test relerr(Complex{BigFloat}.(y), FFTL.fft(Complex{BigFloat}.(x), region)) < 1e-29
+    end
+    # Float32x2 (limbs of Float32, tables from double-Float64 roots), both arithmetics
+    for (dims, region) in (((60,), 1:1), ((16, 9), 1:2), ((124,), 1:1), ((101,), 1:1)), limbs in (true, false)
+      x = [Complex{Float32x2}(complex(rand(BigFloat) - 0.5, rand(BigFloat) - 0.5)) for _ in CartesianIndices(dims)]
+      y = FFTL.plan_ka(be, Float32x2, dims, -1; region, limbs) * x; KernelAbstractions.synchronize(be)
+      @test relerr(Complex{BigFloat}.(y), FFTL.fft(Complex{BigFloat}.(x), region)) < 1e-13
+    end
+    r = [Float32x2(rand(BigFloat) - 0.5) for _ in 1:40]
+    y = FFTL.plan_ka_r2r(be, Float32x2, (40,), (FFTL.REDFT10,)) * r; KernelAbstractions.synchronize(be)
+    @test relerr(BigFloat.(y), FFTL.r2r(BigFloat.(r), FFTL.REDFT10)) < 1e-13
+  end
+end

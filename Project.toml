@@ -14,10 +14,12 @@ SIMD = "fdea26ae-647d-5447-a871-4b548cad5224"
 [weakdeps]
 GPUArraysCore = "46192b85-c4d5-4398-a991-12ede77f4527"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+MultiFloats = "bdf0d083-296b-4888-a5b6-7498122e68a5"
 
 [extensions]
 FFTLGPUArraysExt = ["GPUArraysCore", "KernelAbstractions"]
 FFTLKernelAbstractionsExt = "KernelAbstractions"
+FFTLMultiFloatsExt = "MultiFloats"
 
 [compat]
 AbstractFFTs = "1.5"
@@ -27,6 +29,7 @@ GPUArraysCore = "0.1, 0.2"
 InteractiveUtils = "1"
 KernelAbstractions = "0.10"
 LinearAlgebra = "1"
+MultiFloats = "3.3"
 PrecompileTools = "1"
 Preferences = "1"
 SIMD = "3"
@@ -37,7 +40,8 @@ julia = "1.10"
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+MultiFloats = "bdf0d083-296b-4888-a5b6-7498122e68a5"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Aqua", "FFTW", "KernelAbstractions", "Test"]
+test = ["Aqua", "FFTW", "KernelAbstractions", "MultiFloats", "Test"]

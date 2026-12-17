@@ -11,13 +11,21 @@
 # Odd primes use the symmetric form
 #   X_k, X_{r-k} = A ± σ·i·B,  A = a_0 + Σ_j (a_j + a_{r-j}) cos(2πjk/r),  B = Σ_j (a_j - a_{r-j}) sin(2πjk/r).
 #
+# The constants (cos, sin, √½) are computed in the number type F: Float64 literals by default; the
+# GPU kernels of other floating-point types take BigFloat (at the caller's precision) and convert
+# the literals to their element type, as Float64 constants would limit them to about 1e-16.
 
-mutable struct CodeGen
+mutable struct CodeGen{F}
   stmts::Vector{Any}
   n::Int
   σ::Int
 end
-CodeGen(σ) = CodeGen(Any[], 0, σ)
+CodeGen(σ::Int, ::Type{F} = Float64) where {F} = CodeGen{F}(Any[], 0, σ)
+
+# f(a / b) for f = cospi or sinpi, and √½, in the number type F (for Float64 the same values as
+# f(a / b) of the integers a, b)
+trigpi(::CodeGen{F}, f, a, b) where {F} = f(F(a) / b)
+sqrthalf(::CodeGen{F}) where {F} = sqrt(F(0.5))
 
 function emit!(g::CodeGen, ex)
   g.n += 1
@@ -56,9 +64,9 @@ function twiddle!(g, t, e, N)
     # W_N^e = exp(σ·iπ/4) · (σ·i)^((e8-1)/2),  exp(σ·iπ/4) = (1 + σ·i)/√2
     e8 = 8e ÷ N
     s = emit!(g, g.σ == -1 ? :(fcadd270($(t[1]), $(t[1]))) : :(fcadd90($(t[1]), $(t[1]))))
-    return (emit!(g, :($(sqrt(0.5)) * $s)), mod(t[2] + unit(g) * ((e8 - 1) ÷ 2), 4))
+    return (emit!(g, :($(sqrthalf(g)) * $s)), mod(t[2] + unit(g) * ((e8 - 1) ÷ 2), 4))
   end
-  c, s = cospi(2e / N), g.σ * sinpi(2e / N)
+  c, s = trigpi(g, cospi, 2e, N), g.σ * trigpi(g, sinpi, 2e, N)
   (emit!(g, :(ccmul($(t[1]), cconst(VT, $c, $s)))), t[2])
 end
 
@@ -81,11 +89,11 @@ function prime!(g, a)
   for k in 1:h
     A = a[1]
     for j in 1:h
-      A = rmuladd!(g, sp[j], cospi(2j * k / r), A)
+      A = rmuladd!(g, sp[j], trigpi(g, cospi, 2j * k, r), A)
     end
-    B = scale!(g, sinpi(2 * k / r), dm[1])
+    B = scale!(g, trigpi(g, sinpi, 2 * k, r), dm[1])
     for j in 2:h
-      B = rmuladd!(g, dm[j], sinpi(2j * k / r), B)
+      B = rmuladd!(g, dm[j], trigpi(g, sinpi, 2j * k, r), B)
     end
     # X_k = A + σ·i·B and X_(r-k) = A - σ·i·B; -i·B is the term (B, 1), +i·B the term (B, 3)
     X[k+1] = plus!(g, (A, 0), rotate((B, 0), g.σ == -1 ? 1 : 3))
@@ -122,13 +130,14 @@ function dft!(g::CodeGen, a::Vector)
 end
 
 """
-    codelet(r, σ) -> (stmts, inputs, outputs)
+    codelet(r, σ, F = Float64) -> (stmts, inputs, outputs)
 
 Statements computing a size-`r` DFT with sign `σ` from the input symbols `a1…ar` into the
-returned output symbols.
+returned output symbols. The constants are literals of the number type `F` (`BigFloat`: at the
+precision in effect).
 """
-function codelet(r::Int, σ::Int)
-  g = CodeGen(σ)
+function codelet(r::Int, σ::Int, F::Type = Float64)
+  g = CodeGen(σ, F)
   a = [Symbol("a", j) for j in 1:r]
   X = dft!(g, [(s, 0) for s in a])
   out = [force!(g, X[k]) for k in 1:r]

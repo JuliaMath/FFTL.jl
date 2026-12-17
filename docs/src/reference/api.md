@@ -89,6 +89,9 @@ Available after `using KernelAbstractions` and a GPU package.
 plan_ka
 plan_ka_rfft
 scratch_size
+FFTL.double_word
+FFTL.dw_limbs
+FFTL.dw_value
 ```
 
 `plan_ka_brfft` and `plan_ka_r2r` are documented with `plan_ka_rfft`.

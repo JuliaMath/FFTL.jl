@@ -29,3 +29,8 @@ for `BigFloat` to a few units in the last place of the type.
 
 A `Vector{Int}` is therefore transformed as `ComplexF64`. To compute it in `BigFloat`, convert
 the input first: `fft(big.(v))`.
+
+On the GPU, the plans of the KernelAbstractions extension take these types too when they are
+isbits, such as the double-word types of MultiFloats.jl (`Float32x2`), which give more than
+single precision on GPUs without `Float64`: see [Double-word and other floating-point
+types](@ref "Double-word and other floating-point types").
