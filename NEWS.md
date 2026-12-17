@@ -13,6 +13,24 @@
   that run Bluestein's or Rader's algorithm in one kernel along a dimension failed with
   an `AssertionError` (`Float32` 400×113×139 on an Apple M4 Max). The arrays next to those kernels
   now stay unpadded.
+- GPU plans take floating-point element types other than `Float32` and `Float64`: `plan_ka`,
+  `plan_ka_rfft`, `plan_ka_brfft`, `plan_ka_r2r`, and `plan_fft` & co. on GPU arrays, for any isbits
+  type of the generic path (not `Float16`) that converts from `BigFloat` and has a method of
+  `precision`. Double-word types such as MultiFloats.jl's `Float32x2` give about 48 bits on GPUs
+  without `Float64`. Their twiddle tables and kernel constants are computed beyond `Float64`, so the
+  error is that of the type (`Float32x3`: about 2e-22); their local chains use radices up to 4 and
+  no radix 9 (radix 2 for 5-smooth lengths with a factor 5), their passes fit the workgroup memory
+  of larger values, and lengths that take Rader's algorithm in `Float32` take Bluestein's. `Float32`
+  and `Float64` plans are unchanged.
+- Double-word types can opt in to faster GPU kernels through `FFTL.double_word(T)`, `FFTL.dw_limbs`
+  and `FFTL.dw_value` (a trait; FFTL depends on no double-word package). The butterflies and twiddle
+  products of such types then compute on the limbs, with sums and products kept as unnormalized
+  pairs that are normalized once per butterfly output. With MultiFloats.jl's `Float32x2` (trait
+  methods in the package extension `FFTLMultiFloatsExt`, loaded with MultiFloats) complex transforms
+  took 0.53 to 0.82 of the time on an Apple M4 Max (64³ to 4096², 2²⁰), 0.96 at 256³, where memory
+  bandwidth bounds them, and 0.65 (geometric mean, 0.36 to 1.23) on held-out sizes; one of 26,
+  23×198×188, was slower. The max-norm error grew from 2e-15–1.5e-14 to 3.6e-15–2e-14. Stages of
+  radix 23 to 31 in chains of several stages keep the type's own arithmetic.
 
 ## 0.3.5
 

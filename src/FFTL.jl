@@ -63,6 +63,7 @@ export fft, bfft, ifft, rfft, brfft, irfft,
             :plan_pass, :plan_r2r_pass, :plan_r2c_pass, :plan_c2r_pass, :apply!,
             :RPlan, :RRFFTPlan, :RR2RPlan, :execute!, :execute_r2c!, :execute_c2r!, :execute_r2r!,
             :plan_ka, :plan_ka_rfft, :plan_ka_brfft, :plan_ka_r2r, :scratch_size,
+            :double_word, :dw_limbs, :dw_value,
             :cpu_caches, :set_cpu_caches!, :clear_cache!, :PRECOMPILE_WORKLOAD))
 end
 

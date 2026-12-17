@@ -118,7 +118,7 @@ struct R2RBuffers{T}
   b3::Vector{Complex{T}}
   blk::Vector{T}
 end
-R2RBuffers{T}(n) where {T} = R2RBuffers{T}(Vector{T}(undef, 2n + 4), Vector{Complex{T}}(undef, 2n + 4),
+R2RBuffers{T}(n::Integer) where {T} = R2RBuffers{T}(Vector{T}(undef, 2n + 4), Vector{Complex{T}}(undef, 2n + 4),
   Vector{Complex{T}}(undef, 2n + 4), Vector{Complex{T}}(undef, 2n + 4), Vector{Complex{T}}(undef, 2n + 4),
   Vector{T}(undef, r2r_block(T) * n))
 
