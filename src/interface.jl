@@ -340,12 +340,24 @@ ifft(x::AbstractArray, region = 1:ndims(x)) = plan_ifft(x, region) * x
     InplacePlan(p)
 
 A plan that applies `p` in place: `q * x` overwrites `x` and returns it, as FFTW.jl's in-place
-plans do. Returned by `plan_fft!`, `plan_bfft!`, `plan_ifft!`, `plan_dct!` and `plan_idct!`.
+plans do. Returned by `plan_fft!`, `plan_bfft!`, `plan_ifft!`, `plan_r2r!`, `plan_dct!` and
+`plan_idct!`.
+
+The GPU plans (KernelAbstractions: complex, and real-to-real of real arrays) cannot run with their
+output on their input. Their in-place plan writes an output array that it makes at its first call
+and keeps for the next ones, and copies it back. The kept array has the size of `x`, and the
+inverse plan (`inv(q)`) keeps its own. As with the plans' own buffers, one such plan should not
+run on two tasks at once. An `x` of another array type than `similar(x)` returns (a view, a
+reshaped array) gets a new output array per call. Other plans that cannot run in place make a
+new output array per call.
 """
 mutable struct InplacePlan{T,P<:AbstractFFTs.Plan{T}} <: AbstractFFTs.Plan{T}
   p::P
+  # the output array kept for `p` (GPU plans, see inplace_reuse!), or nothing. Its type is known
+  # at the first call only; the one dynamic dispatch per call costs little next to a GPU launch.
+  out::Any
   pinv::AbstractFFTs.Plan{T}
-  InplacePlan(p::AbstractFFTs.Plan{T}) where {T} = new{T,typeof(p)}(p)
+  InplacePlan(p::AbstractFFTs.Plan{T}) where {T} = new{T,typeof(p)}(p, nothing)
 end
 
 Base.size(q::InplacePlan) = size(q.p)
@@ -353,13 +365,28 @@ Base.ndims(q::InplacePlan) = ndims(q.p)
 AbstractFFTs.fftdims(q::InplacePlan) = AbstractFFTs.fftdims(q.p)
 AbstractFFTs.plan_inv(q::InplacePlan) = InplacePlan(inv(q.p))
 LinearAlgebra.mul!(y::AbstractArray, q::InplacePlan, x::AbstractArray) = mul!(y, q.p, x)
-Base.:*(q::InplacePlan, x::AbstractArray) = inplace!(q.p, x)
+Base.:*(q::InplacePlan, x::AbstractArray) = inplace!(q.p, x, q)
 Base.show(io::IO, q::InplacePlan) = (print(io, "in-place "); show(io, q.p))
 
 # The complex CPU plans may run with y === x: every pass loads a line before it stores it.
 # Other plans go through a temporary.
 inplace!(p::Union{FFTLPlan{T},AbstractFFTs.ScaledPlan{<:Any,<:FFTLPlan{T}}}, x::StridedArray{Complex{T}}) where {T} = mul!(x, p, x)
 inplace!(p::AbstractFFTs.Plan, x::AbstractArray) = copyto!(x, p * x)
+# with the InplacePlan q: plans of the extensions that keep their output array in q add methods
+inplace!(p::AbstractFFTs.Plan, x::AbstractArray, q::InplacePlan) = inplace!(p, x)
+
+# Output array kept in q: a GPU plan that writes a new device array per call spends more on the
+# allocation than on the transform. The array is made again when x changes its type or size.
+function inplace_reuse!(p::AbstractFFTs.Plan, x::AbstractArray, q::InplacePlan)
+  y = q.out
+  if !(y isa typeof(x) && size(y) == size(x))
+    y = similar(x)
+    q.out = y
+  end
+  mul!(y, p, x)
+  copyto!(x, y)
+  return x
+end
 
 """
     plan_fft!(x, region = 1:ndims(x); …), plan_bfft!, plan_ifft!

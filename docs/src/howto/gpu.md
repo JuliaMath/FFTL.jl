@@ -27,7 +27,9 @@ Rd = FFTL.rfft(MtlArray(randn(Float32, 1024, 1024)))
 - **Threads are ignored.** The device runs the parallelism.
 - **Plans cost memory.** A plan holds one or two buffers of the array's size on the device
   (two where the intermediate results use the padded layout, on Apple GPUs from half the
-  system level cache on). Plans made with `buffers = false` hold none, see below.
+  system level cache on). Plans made with `buffers = false` hold none, see below. An in-place
+  plan (`plan_fft!` & co.) also keeps one output array of the array's size from its first call;
+  its inverse keeps its own.
 - **Plans compile.** Making a plan for a new size generates and compiles its kernels. Make plans
   once and keep them, as on the CPU.
 - **Element types.** `Float32` and `Float64` where the device supports `Float64`. Complex

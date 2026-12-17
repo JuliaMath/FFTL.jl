@@ -1,5 +1,14 @@
 # News
 
+## Unreleased
+
+- In-place plans of GPU arrays (`plan_fft!`, `plan_bfft!`, `plan_ifft!`, and `plan_r2r!` of real
+  arrays) keep their output array from the first call on, instead of a new device array per call:
+  0.33 to 0.70 of the time on an Apple M4 Max (`Float32`, 64³ to 4096², 2²⁰; 4096 points a tie).
+  The kept array has the size of the input (the inverse plan keeps its own), and as with the
+  plans' own buffers, one such plan should not run on two tasks at once. CPU plans and
+  `plan_dct!`, `plan_idct!` are unchanged.
+
 ## 0.3.5
 
 - GPU plans without own buffers: `buffers = false` in `plan_ka`, `plan_fft`, `plan_bfft`,
