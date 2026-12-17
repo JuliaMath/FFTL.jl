@@ -760,6 +760,9 @@ Up to 16 MB (1024², 128³, 2048×1024) the placement makes no difference and pa
 sizes without a power-of-two stride between half the cache and 5/6 of it (1920², 2304×2048, 160³,
 192²×128) padding costs its index map, 0–2 %, so they stay unpadded.
 
+The kernels with ragged lanes (Bluestein's and Rader's algorithm in one kernel) address the plain
+layout only, so the arrays they read or write stay unpadded, whatever the rule above says.
+
 
 **Decision (2026-11-01).** Real transforms (r2c, c2r, all real-to-real kinds including halfcomplex), a
 KernelAbstractions GPU path (complex; Metal and CUDA tuned), a trimmed C library (`libfftl`, all CPU

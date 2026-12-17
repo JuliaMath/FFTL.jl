@@ -183,5 +183,9 @@ end
   FFTL.plan_ka(be, Float32, size(b), -1; pad = 4) * b
   @test pa * a == ya
   @test relerr(ya, dftn(a, 1:3)) < tol(Float32)
+  # padded layout next to a one-kernel dimension of prime length (ragged lanes, plain layout
+  # only): the arrays that kernel reads and writes stay unpadded
+  c = rand(ComplexF64, 128, 128, 37)
+  @test relerr(FFTL.plan_ka(be, Float64, size(c), -1; pad = 64) * c, FFTL.fft(c)) < tol(Float64)
 end
 

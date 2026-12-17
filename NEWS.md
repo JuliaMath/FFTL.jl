@@ -1,5 +1,13 @@
 # News
 
+## Unreleased
+
+- Fixed: GPU plans whose intermediate arrays take the padded layout (on Apple GPUs beyond 5/6 of
+  the system level cache, or from half of it with a power-of-two stride; or with `pad > 0`) and
+  that run Bluestein's or Rader's algorithm in one kernel along a dimension failed with
+  an `AssertionError` (`Float32` 400×113×139 on an Apple M4 Max). The arrays next to those kernels
+  now stay unpadded.
+
 ## 0.3.5
 
 - GPU plans without own buffers: `buffers = false` in `plan_ka`, `plan_fft`, `plan_bfft`,
