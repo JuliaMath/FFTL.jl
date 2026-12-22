@@ -809,3 +809,28 @@ transforms) and, from 2026-11-02, generic float types are part of FFTL.
 **Why.** Real passes are needed by NFFT.jl, and the GPU path reuses the generator and the plan structure.
 The parts that do not depend on the backend (codelet generation, factorisation, twiddles, pass
 structure) stay separate from the CPU execution so that the GPU path can share them.
+
+## GPU: pass kernels serve every number of batch items
+
+**Decision (2026-12-22).** A pass kernel is generated and compiled without the number of batch
+items B, which then sets only the number of workgroups, unless its code uses B: ragged lanes,
+packed real lines, and lines of other lengths than the transform's (Bluestein, Rader). The raw
+CUDA kernels bound the workgroup index by the workgroups of the largest arrays (below 2^31
+elements) instead of by those of B.
+
+**Why.** Plans of the same lines for another number of batch items reuse the kernel and, on
+CUDA, its compiled function. Batches whose counts change between plans compiled again for every
+new count: FastDCTs.jl's batched Chebyshev transforms make one `plan_r2r` per segment length,
+over a number of segments that changes from call to call. On an RTX A6000, DCT-II plans of four
+lengths (48, 96, 160 and 224, `Float32`) for one number of lines after another, in a fresh
+process, took 2.1 to 2.9 s to plan and run for every new number before. Now a number compiles
+only when it needs a shape of workgroup that no earlier number needed (the lines per workgroup
+divide the number): after 1000 lines, 1001, 1021 and 1500 took 2.75, 1.02 and 0.74 s, and 3007,
+4000 and 7919 no compilation.
+
+Kernel times of plain arrays, interleaved A/B, each version in its own process, three rounds
+(c2c, r2c, DCT-II and DCT-III along dimensions 1 and 2, `Float32` and `Float64`, 13 cases):
+median ratios 0.995 to 1.013 on the RTX A6000 (A/A 0.995 to 1.004), 0.968 to 1.037 on an H100
+PCIe (A/A 0.997 to 1.013). The case outside ±2 %, the two-dimensional c2c of 256 × 256
+`Float32` (1.3 % and 3.7 % slower), is a call that takes twice the time of its two kernels;
+both kernels compile to the same registers and workgroups and run in the same time as before.

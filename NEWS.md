@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- GPU plans of the same lines for another number of batch items reuse their kernels and, on
+  CUDA, the compiled functions, except where a kernel's code depends on the number (Bluestein's
+  and Rader's lines, ragged lanes, packed real lines). A new number of batch items compiles
+  only when it needs a new shape of workgroup: on an RTX A6000, DCT-IIs of four lengths took
+  2.1 to 2.9 s to plan and run for each new number of lines, and after the first few numbers
+  now take no compilation.
 - In-place plans of GPU arrays (`plan_fft!`, `plan_bfft!`, `plan_ifft!`, and `plan_r2r!` of real
   arrays) keep their output array from the first call on, instead of a new device array per call:
   0.33 to 0.70 of the time on an Apple M4 Max (`Float32`, 64³ to 4096², 2²⁰; 4096 points a tie).
