@@ -1431,7 +1431,7 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
       ya = sp.dst === :y ? ((get(sp, :post, false) && get(sp, :rh, 0) >= 2) || pkm in (:dct2, :dst2, :c2r, :c2re, :dct2e, :dst2e) ? rD : dD) : d1
       xa = sp.src === :y ? dD : sp.src === :x ? ((get(sp, :pre, false) && get(sp, :rh, 0) >= 2) || get(sp, :xreal, false) || pkm in (:r2c, :dct2, :dst2, :r2ce, :dct2e, :dst2e) ? rD : dD) : d1
       kk = Base.invokelatest(dcc, k, ya, xa, tw, tw, tw, bytes, bytes > 0 ? 0 : W)
-      push!(steps, (RawLaunch(kk, W, groups, bytes, (ya, xa, tw, sp.cin, sp.cout), cu), groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
+      push!(steps, (RawLaunch(kk, W, groups, bytes, (ya, xa, tw, sp.cin, sp.cout), cu.cudaconvert, cu.stream), groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
     else
       kk = Base.invokelatest(k, backend, W)
       push!(steps, (kk, groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
@@ -1483,7 +1483,8 @@ default_pad(dims, region, T, prof = :apple, lim = LIM0) = prof === :apple && len
 # much as the whole kernel of a small transform. Without these CUDA.jl internals the pass is
 # launched through the kernel object. Arguments of other device types than the plan's arrays
 # (array types whose getindex and setindex! map the transform's elements to memory, which act as
-# load and store hooks) get the pass compiled for their types, once per type.
+# load and store hooks) get the pass compiled for their types, once per type, with a parameter
+# block of its own.
 struct RawLaunch{K,F,A,B,C,L,S}
   kern::K                      # CUDA.jl HostKernel
   fun::F                       # its CuFunction
@@ -1498,17 +1499,19 @@ struct RawLaunch{K,F,A,B,C,L,S}
   conv::C                      # cudaconvert
   launch::L                    # cuLaunchKernel
   stream::S                    # current stream
-  other::Dict{Any,Any}         # the pass compiled for other argument types, by their device types
+  other::Dict{Any,Any}         # the pass for other argument types: by their device types (y, x),
+                               # a RawLaunch (fast path), or else by all five, a HostKernel
 end
 
-function RawLaunch(kern, W, groups, bytes, args, cu)
+# `conv`, `stream`: CUDA.jl's cudaconvert and stream
+function RawLaunch(kern, W, groups, bytes, args, conv, stream)
   lib = parentmodule(typeof(kern))
   fast = isdefined(lib, :cuLaunchKernel) && hasfield(typeof(kern), :state) && hasfield(typeof(kern), :fun)
-  ry = Ref(cu.cudaconvert(args[1])); rx = Ref(cu.cudaconvert(args[2]))
-  refs = Any[fast ? Ref(kern.state) : Ref(nothing); ry; rx; [Ref(cu.cudaconvert(a)) for a in args[3:end]]]
+  ry = Ref(conv(args[1])); rx = Ref(conv(args[2]))
+  refs = Any[fast ? Ref(kern.state) : Ref(nothing); ry; rx; [Ref(conv(a)) for a in args[3:end]]]
   RawLaunch(kern, fast ? kern.fun : nothing, W, groups, bytes, ry, rx, refs,
-            Ptr{Cvoid}[Base.unsafe_convert(Ptr{Cvoid}, r) for r in refs], fast, cu.cudaconvert,
-            fast ? lib.cuLaunchKernel : nothing, cu.stream, Dict{Any,Any}())
+            Ptr{Cvoid}[Base.unsafe_convert(Ptr{Cvoid}, r) for r in refs], fast, conv,
+            fast ? lib.cuLaunchKernel : nothing, stream, Dict{Any,Any}())
 end
 
 # A real array where the pass reads or writes complex values (r2c and c2r lines of even length
@@ -1519,11 +1522,8 @@ ascomplex(a, ::Type{D}) where {D} = eltype(a) <: Real && eltype(D) <: Complex ? 
 function launch_raw!(r::RawLaunch{K,F,A,B}, y, x, tw, cin, cout) where {K,F,A,B}
   if r.fast
     a = ascomplex(r.conv(y), A); b = ascomplex(r.conv(x), B)
-    if a isa A && b isa B
-      r.ry[] = a; r.rx[] = b
-      GC.@preserve r y x r.launch(r.fun, r.groups, 1, 1, r.W, 1, 1, r.bytes, r.stream(), r.ptrs, C_NULL)
-      return
-    end
+    a isa A && b isa B ? launch_block!(r, a, b, y, x) : launch_block!(other_launch(r, a, b, tw, cin, cout), a, b, y, x)
+    return
   end
   y = ascomplex(y, A); x = ascomplex(x, B)
   k = r.conv(y) isa A && r.conv(x) isa B ? r.kern : other_kernel(r, y, x, tw, cin, cout)
@@ -1531,7 +1531,25 @@ function launch_raw!(r::RawLaunch{K,F,A,B}, y, x, tw, cin, cout) where {K,F,A,B}
   return
 end
 
-# the pass of `r` compiled for the device types of these arguments
+# launch the pass of `r` with device arrays a (y) and b (x) of its types: y and x, the arrays
+# they come from, are kept alive until the launch is queued
+function launch_block!(r::RawLaunch{K,F,A,B}, a::A, b::B, y, x) where {K,F,A,B}
+  r.ry[] = a; r.rx[] = b
+  GC.@preserve r y x r.launch(r.fun, r.groups, 1, 1, r.W, 1, 1, r.bytes, r.stream(), r.ptrs, C_NULL)
+  return
+end
+
+# the pass of `r` compiled for device arrays a (y) and b (x) of other types, with its own
+# parameter block
+function other_launch(r::RawLaunch, a, b, tw, cin, cout)
+  get!(r.other, (typeof(a), typeof(b))) do
+    dcc = Base.invokelatest(getfield, Kernels, :cuda_dyn_compile)
+    k = Base.invokelatest(dcc, r.kern.f, a, b, tw, cin, cout, r.bytes, r.bytes > 0 ? 0 : r.W)
+    RawLaunch(k, r.W, r.groups, r.bytes, (a, b, tw, cin, cout), r.conv, r.stream)
+  end
+end
+
+# the pass of `r` compiled for the device types of these arguments (CUDA.jl's call path)
 function other_kernel(r::RawLaunch, args...)
   tt = Tuple{map(a -> typeof(r.conv(a)), args)...}
   get!(r.other, tt) do

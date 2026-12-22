@@ -8,6 +8,11 @@
   only when it needs a new shape of workgroup: on an RTX A6000, DCT-IIs of four lengths took
   2.1 to 2.9 s to plan and run for each new number of lines, and after the first few numbers
   now take no compilation.
+- On CUDA, plans transform arrays of other types than their own (wrappers of `CuArray`s, or
+  arrays that keep their elements elsewhere): the passes compile for each new combination of
+  argument types on the first call with it, and launch through a parameter block of their own
+  (2.6 µs of host time per call on an RTX A6000, against 4.3 µs through CUDA.jl's call path).
+  See "Arrays of other types" in the GPU how-to.
 - In-place plans of GPU arrays (`plan_fft!`, `plan_bfft!`, `plan_ifft!`, and `plan_r2r!` of real
   arrays) keep their output array from the first call on, instead of a new device array per call:
   0.33 to 0.70 of the time on an Apple M4 Max (`Float32`, 64³ to 4096², 2²⁰; 4096 points a tie).

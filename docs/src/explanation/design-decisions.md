@@ -852,11 +852,16 @@ one vector: on an RTX A6000, 10⁵ segments of `SVector{3, Float32}` values with
 (one `plan_r2r` per N, the DCT-II along dimension 1 of N × 3S arrays over the segments) took
 0.61 ms, against 1.98 ms for a gather kernel, the same DCTs of plain arrays and a scatter kernel.
 
-Such calls go through CUDA.jl's call path, not the parameter block, and the plan still compiles
-its passes for `CuArray` arguments at plan time.
+Such calls get a parameter block of their own (`RawLaunch.other` holds a `RawLaunch` per pair
+of device types of y and x), as the plan's own arrays do: through CUDA.jl's call path a launch
+cost the host 1.7 µs more. On an RTX A6000, enqueueing DCT-IIs of 96 × 64 `Float32` through an
+array type that reads and writes a `CuVector` took 4.29 µs of host time per call before, 2.61
+µs now, against 2.45 µs for `CuArray`s (medians of three interleaved rounds, each version in
+its own process). The plan still compiles its passes for `CuArray` arguments at plan time.
 
 The raw passes read their sources through `Base.Experimental.Const` (read-only loads), which has
 methods for device arrays only. An array of another type is read through it when the type
 defines a method, and as it is otherwise (`readonly`, a `hasmethod` check that compiles to a
 constant, on Julia 1.10 and 1.12). Without that check such an array failed to compile on CUDA
 although the same array worked on KernelAbstractions' CPU backend.
+
