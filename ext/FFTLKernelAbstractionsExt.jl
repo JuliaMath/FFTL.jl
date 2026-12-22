@@ -35,6 +35,10 @@ retype(x, T) = x
 module Kernels
   using KernelAbstractions
   import FFTL: fcadd90, fcadd270, ccmul, cconst
+  # The raw CUDA kernels read their sources through Base.Experimental.Const (ld.global.nc): device
+  # arrays, and arrays of other types that define a method for it. Other arrays are read as they
+  # are. The check is resolved when the kernel compiles.
+  @inline readonly(a) = hasmethod(Base.Experimental.Const, Tuple{typeof(a)}) ? Base.Experimental.Const(a) : a
   # padded layout (n1, pad): logical index l at l + pad ⌊l / n1⌋
   @inline padmap(l, n1, pad) = l + pad * (l ÷ n1)
   # selected lines of a full array (LineMap, see line_layout): the compact index l splits into
@@ -912,7 +916,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
           tid = CUDA.threadIdx().x % Int32 - Int32(1)
           grp = CUDA.blockIdx().x % Int32 - Int32(1)
           assume(Int32(0) <= tid < $(Int32(W))); assume(Int32(0) <= grp < $(Int32(ngmax)))
-          $(dyn ? nothing : :((x, tw, cin, cout) = map(Base.Experimental.Const, (x, tw, cin, cout))))
+          $(dyn ? nothing : :((x, tw, cin, cout) = map(readonly, (x, tw, cin, cout))))
           $(idxpre.args...)
           buf = $(dyn ? :(CUDA.CuDynamicSharedArray(Complex{$T}, ($nbuf,))) : :(CUDA.CuStaticSharedArray(Complex{$T}, ($nbuf,))))
           $((unsync(e) for e in body)...)
@@ -1476,9 +1480,10 @@ default_pad(dims, region, T, prof = :apple, lim = LIM0) = prof === :apple && len
 # A raw CUDA pass with its parameter block built at plan time: the kernel state and the five
 # arguments, of which each call rewrites y and x only. CUDA.jl's call path converts, boxes and
 # registers every argument and sets launch attributes per launch, about 2 µs on an A6000, as
-# much as the whole kernel of a small transform. Without these CUDA.jl internals, or for
-# arguments of other types than the plan's arrays (views), the pass is launched through the
-# kernel object.
+# much as the whole kernel of a small transform. Without these CUDA.jl internals the pass is
+# launched through the kernel object. Arguments of other device types than the plan's arrays
+# (array types whose getindex and setindex! map the transform's elements to memory, which act as
+# load and store hooks) get the pass compiled for their types, once per type.
 struct RawLaunch{K,F,A,B,C,L,S}
   kern::K                      # CUDA.jl HostKernel
   fun::F                       # its CuFunction
@@ -1493,6 +1498,7 @@ struct RawLaunch{K,F,A,B,C,L,S}
   conv::C                      # cudaconvert
   launch::L                    # cuLaunchKernel
   stream::S                    # current stream
+  other::Dict{Any,Any}         # the pass compiled for other argument types, by their device types
 end
 
 function RawLaunch(kern, W, groups, bytes, args, cu)
@@ -1502,7 +1508,7 @@ function RawLaunch(kern, W, groups, bytes, args, cu)
   refs = Any[fast ? Ref(kern.state) : Ref(nothing); ry; rx; [Ref(cu.cudaconvert(a)) for a in args[3:end]]]
   RawLaunch(kern, fast ? kern.fun : nothing, W, groups, bytes, ry, rx, refs,
             Ptr{Cvoid}[Base.unsafe_convert(Ptr{Cvoid}, r) for r in refs], fast, cu.cudaconvert,
-            fast ? lib.cuLaunchKernel : nothing, cu.stream)
+            fast ? lib.cuLaunchKernel : nothing, cu.stream, Dict{Any,Any}())
 end
 
 # A real array where the pass reads or writes complex values (r2c and c2r lines of even length
@@ -1519,8 +1525,19 @@ function launch_raw!(r::RawLaunch{K,F,A,B}, y, x, tw, cin, cout) where {K,F,A,B}
       return
     end
   end
-  r.kern(ascomplex(y, A), ascomplex(x, B), tw, cin, cout; threads = r.W, blocks = r.groups, shmem = r.bytes)
+  y = ascomplex(y, A); x = ascomplex(x, B)
+  k = r.conv(y) isa A && r.conv(x) isa B ? r.kern : other_kernel(r, y, x, tw, cin, cout)
+  k(y, x, tw, cin, cout; threads = r.W, blocks = r.groups, shmem = r.bytes)
   return
+end
+
+# the pass of `r` compiled for the device types of these arguments
+function other_kernel(r::RawLaunch, args...)
+  tt = Tuple{map(a -> typeof(r.conv(a)), args)...}
+  get!(r.other, tt) do
+    dcc = Base.invokelatest(getfield, Kernels, :cuda_dyn_compile)
+    Base.invokelatest(dcc, r.kern.f, args..., r.bytes, r.bytes > 0 ? 0 : r.W)
+  end
 end
 
 # `sc`: the plan's buffers as a NamedTuple of scratch views (plans without own buffers)

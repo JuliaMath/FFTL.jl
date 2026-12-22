@@ -834,3 +834,29 @@ median ratios 0.995 to 1.013 on the RTX A6000 (A/A 0.995 to 1.004), 0.968 to 1.0
 PCIe (A/A 0.997 to 1.013). The case outside ±2 %, the two-dimensional c2c of 256 × 256
 `Float32` (1.3 % and 3.7 % slower), is a call that takes twice the time of its two kernels;
 both kernels compile to the same registers and workgroups and run in the same time as before.
+
+## GPU: CUDA passes compile for arrays of other types
+
+**Decision (2026-12-22).** A raw CUDA pass called with arguments whose device types differ from
+the plan's arrays compiles itself for those types on the first such call and keeps that kernel
+(`RawLaunch.other`, by argument types). Before, such a call went to the kernel compiled for the
+plan's arrays.
+
+**Why.** The generated kernels index their arrays linearly only (`x[i]`, `y[i] = v`), so an
+array type whose `getindex` and `setindex!` map the transform's elements to memory acts as a
+load and a store hook: the transform reads its input from and writes its output to any layout,
+in the same kernel, without copies. The KernelAbstractions path already compiles for each
+argument type; the raw CUDA passes are compiled at plan time for the plan's `CuArray` types
+only. FastDCTs.jl's batched Chebyshev transforms use this for segments of different lengths in
+one vector: on an RTX A6000, 10⁵ segments of `SVector{3, Float32}` values with N from 48 to 224
+(one `plan_r2r` per N, the DCT-II along dimension 1 of N × 3S arrays over the segments) took
+0.61 ms, against 1.98 ms for a gather kernel, the same DCTs of plain arrays and a scatter kernel.
+
+Such calls go through CUDA.jl's call path, not the parameter block, and the plan still compiles
+its passes for `CuArray` arguments at plan time.
+
+The raw passes read their sources through `Base.Experimental.Const` (read-only loads), which has
+methods for device arrays only. An array of another type is read through it when the type
+defines a method, and as it is otherwise (`readonly`, a `hasmethod` check that compiles to a
+constant, on Julia 1.10 and 1.12). Without that check such an array failed to compile on CUDA
+although the same array worked on KernelAbstractions' CPU backend.
