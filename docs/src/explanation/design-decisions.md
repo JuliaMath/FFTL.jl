@@ -865,3 +865,43 @@ defines a method, and as it is otherwise (`readonly`, a `hasmethod` check that c
 constant, on Julia 1.10 and 1.12). Without that check such an array failed to compile on CUDA
 although the same array worked on KernelAbstractions' CPU backend.
 
+## GPU: the hooks of real transforms reach the user's arrays by batch item
+
+**Decision (2026-12-22).** The hooks of real transforms (the loads of the first pass and the
+stores of the last) read and write the user's arrays through `FFTL.itembase`, `FFTL.loaditem`
+and `FFTL.storeitem!`: a kernel takes the base of each batch item it touches once (per
+workgroup, whose lanes lie in one item, or per lane where lanes are batch items) and reaches
+the item's elements from it. The defaults give the same addresses as before, so plain arrays
+run the same kernels. The three methods are internal: an array type may add methods to them,
+as FastDCTs.jl does, but they may change in any release. They can become public once the
+interface has settled.
+
+**Why.** An array type that keeps its batch items elsewhere had only linear indexing to map
+them: FastDCTs.jl's segments of different lengths in one vector looked their start up in a
+table for every element, a load before each load and store that the passes' small workgroups
+could not hide. Through `itembase` the table is read once per item. FFTL's DCT-II and DCT-III
+of arrays that keep their items where a table of starts says (shuffled, with gaps), before and
+after this change, medians of three interleaved rounds, each version in its own process:
+values of 3 floats along dimension 1 of 96 × 72000 and of 15 floats along dimension 2 of
+15 × 96 × 24000. On an H100 PCIe these ran 1.07 to 1.45 times faster (time ratios 0.69 to
+0.93; `Float32` along dimension 2: 234 → 204 µs and 302 → 209 µs, against 176 and 183 µs for
+plain arrays). On an RTX A6000 they ran 1.03 to 1.10 times faster in `Float32` along dimension
+1, and the same in `Float64` (0.99 to 1.00); the `Float32` DCT-II along dimension 2 took 7 %
+longer (445 → 478 µs) and its DCT-III 7 % less (470 → 437 µs). That DCT-II now runs as plain
+arrays do; before, table arrays were faster. Its loads of an item touch each 32-byte sector more
+than once. Without the hooks each load waited for a division and a table lookup, which spread
+the loads out, so that the L1 cache served 46 % of the sectors (Nsight Compute, one launch),
+against 31 % now and 27 to 29 % for plain arrays. The kernel is DRAM-bound and the A6000's 6 MB
+L2 keeps few of the repeated sectors: it read 140 MB from DRAM before, 157 MB now and 161 MB
+for plain arrays, for 138 MB of data. On the H100 (50 MB of L2) the hooks' 2.2 times fewer
+instructions win. Plain arrays: after/before 0.96 to 1.03 on the H100, 1.00 to 1.01 on the
+A6000.
+FastDCTs.jl's batches of 10³ and 10⁵ segments of 48 to 224 values ran 1.02 to 1.24 times
+faster forward and 1.12 to 1.67 times faster inverse on the H100.
+
+Two splits of an address into item and element keep their division where the item is at hand
+(`asplit` and the staged loads of DCT-III with batch lanes): written without it they compiled
+to other register counts and took 3 to 4 % longer on plain arrays (DCT-III of 4096 × 512
+`Float64` on the RTX A6000, of 96 × 72000 `Float32` back to back on the H100). FastDCTs.jl's
+inverse transforms were up to 1.2 times faster with them (3 `Float64`s per value, 129 against
+157 µs); plain arrays come first.

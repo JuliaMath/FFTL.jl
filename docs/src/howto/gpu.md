@@ -106,6 +106,39 @@ The values of the output outside the selected lines stay as they were. The passe
 selected lines only, at the speed of a contiguous array of their size. `lines` works with complex
 plans along one dimension.
 
+## Arrays of other types
+
+A plan also transforms arrays of other types than the ones it was made for, as long as they hold
+their elements on the same device: wrappers of device arrays, or arrays that keep their elements
+somewhere else in memory. The kernels reach them through linear `getindex` and `setindex!`, so
+such an array type needs `IndexLinear()` indexing and an `Adapt.adapt_structure` method, like
+any other kernel argument. On CUDA, a plan compiles its kernels for each new combination of
+argument types, on the first call with it.
+
+This array keeps the columns of a matrix at places that a table of starts gives, for example
+segments of one long vector:
+
+```julia
+import Adapt
+struct Columns{T,D,I} <: AbstractArray{T,2}
+  data::D       # the elements, column after column, in any order and with gaps
+  starts::I     # column j starts after element starts[j] of data (0-based)
+  n::Int32; m::Int32
+end
+Columns(data, starts, n, m) = Columns{eltype(data),typeof(data),typeof(starts)}(data, starts, Int32(n), Int32(m))
+Base.size(a::Columns) = (Int(a.n), Int(a.m))
+Base.IndexStyle(::Type{<:Columns}) = IndexLinear()
+Base.getindex(a::Columns, i::Int) = ((j, r) = divrem(i - 1, a.n); a.data[a.starts[j + 1] + r + 1])
+Base.setindex!(a::Columns, v, i::Int) = ((j, r) = divrem(i - 1, a.n); a.data[a.starts[j + 1] + r + 1] = v; a)
+Adapt.adapt_structure(to, a::Columns) = Columns(Adapt.adapt(to, a.data), Adapt.adapt(to, a.starts), a.n, a.m)
+
+p = FFTL.plan_ka_r2r(backend, Float32, (n, m), (FFTL.REDFT10,); region = 1:1)
+mul!(Y, p, X)                       # X, Y: Columns of device arrays
+```
+
+On CUDA, the kernels read their input through `Base.Experimental.Const` (read-only loads) when
+the array type has a method for it, and as it is otherwise.
+
 ## Making plans without a GPU array
 
 `FFTL.plan_ka(backend, T, dims, σ; region)` makes a plan for any KernelAbstractions backend,

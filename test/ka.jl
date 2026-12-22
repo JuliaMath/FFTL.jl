@@ -148,6 +148,33 @@ end
   @test relerr(y, FFTL.plan_fft(ComplexF64.(x)) * ComplexF64.(x)) < tol(Float32)
 end
 
+# An array that keeps its batch items (blocks of len elements) in reverse order, gap elements
+# apart, and gives the kernels their places through FFTL.itembase; with S = true its linear
+# getindex and setindex! throw, so that a transform only reaches it through the item hooks.
+import Adapt
+struct ItemArray{T,N,S,D} <: AbstractArray{T,N}
+  data::D; dims::NTuple{N,Int}; len::Int; gap::Int
+end
+ItemArray{T,N,S}(data::D, dims, len, gap) where {T,N,S,D} = ItemArray{T,N,S,D}(data, dims, len, gap)
+function ItemArray(x::AbstractArray{T,N}, len, gap; strict = false) where {T,N}
+  a = ItemArray{T,N,strict}(zeros(T, (length(x) ÷ len) * (len + gap)), size(x), len, gap)
+  for i in eachindex(x); a.data[itemplace(a, i)] = x[i]; end
+  return a
+end
+Adapt.adapt_structure(to, a::ItemArray{T,N,S}) where {T,N,S} = ItemArray{T,N,S}(Adapt.adapt(to, a.data), a.dims, a.len, a.gap)
+Base.size(a::ItemArray) = a.dims
+Base.IndexStyle(::Type{<:ItemArray}) = IndexLinear()
+itemcount(a::ItemArray) = prod(a.dims) ÷ a.len
+itemplace(a::ItemArray, i) = ((o, r) = divrem(i - 1, a.len); (itemcount(a) - 1 - o) * (a.len + a.gap) + r + 1)
+Base.getindex(a::ItemArray{T,N,false}, i::Int) where {T,N} = a.data[itemplace(a, i)]
+Base.setindex!(a::ItemArray{T,N,false}, v, i::Int) where {T,N} = (a.data[itemplace(a, i)] = v; a)
+Base.getindex(::ItemArray{T,N,true}, ::Int) where {T,N} = error("linear getindex")
+Base.setindex!(::ItemArray{T,N,true}, v, ::Int) where {T,N} = error("linear setindex!")
+FFTL.itembase(a::ItemArray, o, len) = (itemcount(a) - one(o) - o) * Int32(a.len + a.gap)
+FFTL.loaditem(a::ItemArray, b, r) = @inbounds a.data[b + r + one(r)]
+FFTL.storeitem!(a::ItemArray, b, r, v) = (@inbounds a.data[b + r + one(r)] = v; nothing)
+logical(a::ItemArray) = reshape([a.data[itemplace(a, i)] for i in 1:prod(a.dims)], a.dims)
+
 @testset "KernelAbstractions real transforms (CPU backend), $T" for T in pick((Float64, Float32), (Float64,))
   be = KernelAbstractions.CPU()
   for (sz, reg) in pick((((16,), 1:1), ((15,), 1:1), ((2,), 1:1), ((37,), 1:1), ((12, 10), 1:2), ((12, 10), 2:2), ((9, 8, 6), (1, 3)), ((12, 10), (2, 1)), ((9, 8, 6), (3, 1))),
@@ -185,6 +212,30 @@ end
     @test relerr(y, FFTL.r2r(x, k, reg)) < 10tol(T)
     z = copy(x); mul!(z, p, z); KernelAbstractions.synchronize(be)
     @test relerr(z, y) < 10tol(T)
+  end
+  # the hooks reach the user's arrays through FFTL.itembase/loaditem/storeitem!: arrays that keep
+  # their batch items elsewhere (in reverse order, with gaps), along contiguous and strided
+  # dimensions, in one and two passes; with fused hooks only through them (linear getindex and
+  # setindex! throw); r2c output and c2r input as half spectra
+  for k in (FFTL.REDFT10, FFTL.RODFT10, FFTL.REDFT01, FFTL.RODFT01, FFTL.REDFT11, FFTL.RODFT11, FFTL.REDFT00),
+      (sz, reg) in pick((((64, 3), 1), ((4096, 2), 1), ((6, 64, 2), 2), ((32, 4096), 2)), (((64, 3), 1), ((6, 64, 2), 2)))
+    # DCT-I: lines of N + 1 (of 4097 it falls back, see above)
+    k == FFTL.REDFT00 && (sz[reg] > 64 ? continue : (sz = ntuple(i -> sz[i] + (i == reg), length(sz))))
+    x = randn(T, sz); len = prod(sz[1:reg])
+    p = FFTL.plan_ka_r2r(be, T, sz, k; region = reg)
+    @test all(d -> d[1] === :fused, p.dims)
+    X = ItemArray(x, len, 3; strict = true); Y = ItemArray(zeros(T, sz), len, 5; strict = true)
+    mul!(Y, p, X); KernelAbstractions.synchronize(be)
+    @test relerr(logical(Y), FFTL.r2r(x, k, reg)) < 10tol(T)
+  end
+  for sz in pick(((64, 3), (4096, 2)), ((64, 3),))
+    x = randn(T, sz); h = (sz[1] ÷ 2 + 1, sz[2:end]...)
+    Y = ItemArray(zeros(Complex{T}, h), h[1], 2)
+    mul!(Y, FFTL.plan_ka_rfft(be, T, sz; region = 1), x); KernelAbstractions.synchronize(be)
+    @test relerr(logical(Y), FFTL.rfft(x, 1)) < tol(T)
+    X = ItemArray(logical(Y), h[1], 2); z = zeros(T, sz)
+    mul!(z, FFTL.plan_ka_brfft(be, T, sz; region = 1), X); KernelAbstractions.synchronize(be)
+    @test relerr(z, sz[1] * x) < 10tol(T)
   end
   # DCT-I with n - 1 = 37 (Bluestein) and DST-I with n + 1 = 37 or 3: complex DFT of n ∓ 1
   # between kernels of their own
