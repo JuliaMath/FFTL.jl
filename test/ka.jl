@@ -29,6 +29,15 @@ using KernelAbstractions
     y = FFTL.plan_ka(be, T, dims, -1; region = length(dims):length(dims)) * x; KernelAbstractions.synchronize(be)
     @test relerr(y, dftn(x, length(dims):length(dims))) < tol(T)
   end
+  # a pass kernel serves every number of batch items (8 lines per workgroup, or 6 columns of a
+  # strided dimension): plans for another number reuse it
+  for (d1, d2, region) in (((64, 8), (64, 24), 1:1), ((6, 64, 4), (6, 64, 12), 2:2))
+    p1 = FFTL.plan_ka(be, T, d1, -1; region); p2 = FFTL.plan_ka(be, T, d2, -1; region)
+    @test p1.steps[1][1].f === p2.steps[1][1].f
+    x = rand(Complex{T}, d2)
+    y = p2 * x; KernelAbstractions.synchronize(be)
+    @test relerr(y, dftn(x, region)) < tol(T)
+  end
   # plans without own buffers: one scratch array, larger than needed and poisoned, shared by a
   # forward and a backward plan; y holds intermediate results (one buffer for a chain of passes)
   for (dims, region) in (((2^13,), 1:1), ((47,), 1:1), ((12, 10), 1:2), ((16, 9, 5), 1:3), ((6, 7, 8), 2:3))

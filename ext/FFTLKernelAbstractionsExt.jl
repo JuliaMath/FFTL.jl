@@ -298,7 +298,17 @@ local_twcount(n, rs) = sum((R - 1) * (L ÷ R) for (R, L) in zip(rs, accumulate(�
 function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1, 0), pady = (1, 0), lim = LIM0, rhook = 0,
                      pre = rhook > 0, post = rhook < 0, xreal = false, blue2 = false, ragged = false, rader = false, rpack = nothing, raw = false)
   rhook = abs(rhook)
-  @lock PKERNELS_LOCK get!(PKERNELS, (R, G, σ, T, s, N, E, B, Nx, Ny, padx, pady, G * R > lim.nstat, rhook, pre, post, xreal, blue2, ragged, rader, rpack, raw)) do
+  Lp = E * N ÷ R                       # lanes per batch item
+  batchlanes = Lp == 1 && G > 1        # one-pass transforms with E = 1: lanes are batch items
+  gpb = batchlanes ? 1 : Lp ÷ G        # workgroups per batch item
+  ngroups = ragged ? cld(E * B, G) : batchlanes ? B ÷ G : B * gpb
+  @assert ragged || !batchlanes || B % G == 0
+  # The code of a kernel depends on the number of batch items B only with ragged lanes, packed
+  # real lines, and lines of other lengths than the transform's (Nx, Ny: Bluestein, Rader). Every
+  # other kernel serves all B, which set only the number of workgroups: a plan for another B
+  # reuses the kernel, and on CUDA its compiled function.
+  Bk = ragged || blue2 || rader || rpack !== nothing || Nx > 0 || Ny > 0 ? B : 0
+  k, W, bytes = @lock PKERNELS_LOCK get!(PKERNELS, (R, G, σ, T, s, N, E, Bk, Nx, Ny, padx, pady, G * R > lim.nstat, rhook, pre, post, xreal, blue2, ragged, rader, rpack, raw)) do
     # padded layouts (n1, pad): logical index L at L + pad ⌊L / n1⌋; a LineMap (padx/pady of a
     # plan over selected lines) maps through the same padmap
     PX = padx isa Tuple ? Int32.(padx) : (padx, nothing); PY = pady isa Tuple ? Int32.(pady) : (pady, nothing)
@@ -309,16 +319,14 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     rs = local_radices(R, blue2)
     m = N ÷ (R * s)
     sp = E * s                           # stride of q in memory
-    Lp = E * N ÷ R                       # lanes per batch item
-    batchlanes = Lp == 1 && G > 1        # one-pass transforms with E = 1: lanes are batch items
     @assert R * m * s == N
     @assert ragged ? (s == 1 && m == 1 && (E > 1 || blue2) && rhook == 0 && plainx && plainy) :
-            batchlanes ? B % G == 0 : (Lp % G == 0 && (sp > 1 || m % G == 0))
+            batchlanes || (Lp % G == 0 && (sp > 1 || m % G == 0))
     crossing = !ragged && sp > 1 && sp % G != 0   # lanes of a workgroup span several p: p, q per lane
     # ragged (one pass along a strided dimension): lanes are the E·B lines in memory order,
     # cld(E B, G) workgroups; the lanes past the last line take the last line again and store
     # the same values twice
-    NL = E * B
+    NL = E * Bk                          # (0 when the code serves all B)
     lane(l) = ragged ? :(min(b0 + $l, $(Int32(NL - 1)))) : :(b0 + $l)
     Rmax = maximum(rs)
     nel = G * R
@@ -879,9 +887,9 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
         end)
       end
     end
-    gpb = batchlanes ? 1 : Lp ÷ G        # workgroups per batch item
-    ngroups = ragged ? cld(NL, G) : batchlanes ? B ÷ G : B * gpb
-    name = Symbol(crossing ? "ka_passx_" : "ka_pass_", R, "_", join(rs, "x"), "_G", G, "_s", s, "_N", N, "_E", E, "_B", B, "_",
+    # workgroups at most: those of B, or of the largest arrays (below 2^31 elements, G R per workgroup)
+    ngmax = Bk > 0 ? ngroups : typemax(Int32) ÷ (G * R)
+    name = Symbol(crossing ? "ka_passx_" : "ka_pass_", R, "_", join(rs, "x"), "_G", G, "_s", s, "_N", N, "_E", E, Bk > 0 ? "_B$Bk" : "", "_",
                   σ < 0 ? "f" : "b", "_", T, "_x", Nx, "_y", Ny, padx isa Tuple ? (padx[2] > 0 ? "_px$(padx[1])x$(padx[2])" : "") : "_lx$(string(hash(padx), base = 36))",
                   pady isa Tuple ? (pady[2] > 0 ? "_py$(pady[1])x$(pady[2])" : "") : "_ly$(string(hash(pady), base = 36))",
                   dyn ? "_dyn" : "", rhook == 0 ? "" : string("_h", rhook, rpre ? "p" : "", rpost ? "q" : ""), xreal ? "_xr" : "", blue2 ? "_b2" : "", ragged ? "_rg" : "", rader ? "_rd" : "", pk === nothing ? "" : "_$(pk)S$(PS)L$(PL)")
@@ -903,7 +911,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
         function $(Symbol(name, raw && !dyn ? "_raw" : ""))(y, x, tw, cin, cout)
           tid = CUDA.threadIdx().x % Int32 - Int32(1)
           grp = CUDA.blockIdx().x % Int32 - Int32(1)
-          assume(Int32(0) <= tid < $(Int32(W))); assume(Int32(0) <= grp < $(Int32(ngroups)))
+          assume(Int32(0) <= tid < $(Int32(W))); assume(Int32(0) <= grp < $(Int32(ngmax)))
           $(dyn ? nothing : :((x, tw, cin, cout) = map(Base.Experimental.Const, (x, tw, cin, cout))))
           $(idxpre.args...)
           buf = $(dyn ? :(CUDA.CuDynamicSharedArray(Complex{$T}, ($nbuf,))) : :(CUDA.CuStaticSharedArray(Complex{$T}, ($nbuf,))))
@@ -924,9 +932,10 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     end
     Core.eval(Kernels, ex)
     # the kernel exists from the next world age on
-    (Base.invokelatest(getfield, Kernels, Symbol(name, raw && !dyn ? "_raw" : "")), W, ngroups,
+    (Base.invokelatest(getfield, Kernels, Symbol(name, raw && !dyn ? "_raw" : "")), W,
      dyn ? nel * sizeof(Complex{T}) : 0)
   end
+  return k, W, ngroups, bytes
 end
 
 # local chain twiddles (stage i: w_L^(k p) at off_i + (r-1) p + k), then the factor tables of W_N
