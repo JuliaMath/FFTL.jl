@@ -33,7 +33,8 @@ Rd = FFTL.rfft(MtlArray(randn(Float32, 1024, 1024)))
 - **Plans compile.** Making a plan for a new size generates and compiles its kernels. Make plans
   once and keep them, as on the CPU.
 - **Element types.** `Float32` and `Float64` where the device supports `Float64`. Complex
-  transforms are the tuned path.
+  transforms are the tuned path. Other floating-point types run in the same kernels, see
+  [Double-word and other floating-point types](@ref).
 
 ## What is tuned
 
@@ -105,6 +106,45 @@ mul!(t1, p1, xd); mul!(t2, p2, t1); mul!(yd, p3, t2)
 The values of the output outside the selected lines stay as they were. The passes run on the
 selected lines only, at the speed of a contiguous array of their size. `lines` works with complex
 plans along one dimension.
+
+## Double-word and other floating-point types
+
+Apple GPUs have no `Float64`. A double-word type stores a value as the unevaluated sum of two
+`Float32` values, and so gives about 48 bits with `Float32` arithmetic only. FFTL's GPU plans take
+such types, for example `Float32x2` and `Float32x3` of
+[MultiFloats.jl](https://github.com/dzhang314/MultiFloats.jl), and any other isbits
+floating-point type of FFTL's generic path:
+
+```julia
+using FFTL, Metal, MultiFloats
+
+x = randn(ComplexF64, 128, 128, 128)
+xd = MtlArray(Complex{Float32x2}.(x))   # converted on the host
+p = FFTL.plan_fft(xd)
+yd = p * xd
+```
+
+- **Accuracy.** The twiddle tables and the constants of the kernels are computed beyond
+  `Float64` when the plan is made, so the error is that of the type: with `Float32x2`
+  ``3.6 \cdot 10^{-15}`` to ``1.2 \cdot 10^{-14}``, with `Float32x3` about ``2 \cdot 10^{-22}``
+  (relative 2-norm, complex, real and real-to-real transforms, on an Apple M4 Max).
+- **Speed.** These types do several `Float32` operations per operation and move more bytes: with
+  `Float32x2` a transform took 2.1 to 5.4 times as long as in `Float32`, with `Float32x3` 5.6 to
+  17 times (M4 Max, 64³ to 4096² and 2²⁰ points). At these sizes, `Float32x2` on the GPU was
+  faster than the `Float64` transform on all CPU threads of the same machine. Their local
+  Stockham chains use radices up to 4 and no radix 9 (see [Design decisions](@ref "GPU: other floating-point element types")).
+- **Plan time.** Comparable to `Float32` for grids; long lines take up to a few tenths of a
+  second (r2c of 2²²: 0.16 s).
+- **Requirements.** The type is isbits, has a method of `precision` and converts from
+  `BigFloat` on the host. For types of at most 106 bits, a conversion from `Float64`, if there
+  is one, gives faster tables. The arithmetic of the type (`+`, `-`, `*`, `muladd`) must compile for
+  the device, and on Apple GPUs it must not use `Float64`.
+- **Limits.** Lengths that take Rader's algorithm in `Float32` take Bluestein's. On CUDA these
+  plans use KernelAbstractions' launches instead of the raw kernels; this path is not measured
+  on CUDA. ROCm and oneAPI are not tested; there the plans of these types count on 32 KB of
+  workgroup memory. Making a plan computes its tables in `BigFloat` inside `setprecision`. On
+  Julia 1.10 this sets the `BigFloat` precision of all tasks while the plan is made; from Julia
+  1.11 on, it sets the precision of the planning task only.
 
 ## Making plans without a GPU array
 

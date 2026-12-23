@@ -730,6 +730,69 @@ suits fixed selections (one per plan) and not selections that change from call t
 **Not done.** `lines` works with complex plans along one dimension; real and real-to-real plans
 and in-place transforms (`mul!(x, p, x)`) are not covered. The r2r plans keep their own buffers.
 
+## GPU: other floating-point element types
+
+**Decision (2026-12-13).** The KernelAbstractions plans take, besides `Float32` and `Float64`,
+every isbits floating-point type of the generic CPU path (`FFTL.generic_float`, so not
+`Float16`) that converts from `BigFloat` and has a method of `precision`. `Float32` and `Float64`
+keep their rules, tables and literals, and their results are bitwise the same as before (39
+transforms in each type on the CPU backend, and the 39 in `Float32` on an Apple M4 Max: complex
+with Rader and Bluestein lengths, real, and real-to-real). For the other types:
+
+- **Tables and constants beyond `Float64`.** The constants of the codelets are computed in
+  `BigFloat` (`codelet(r, σ, BigFloat)`) and converted to the element type. For types of at most
+  106 bits, each twiddle factor is the product of two double-`Float64` roots from two tables of
+  about ``\sqrt{2b}`` entries for the denominator ``b`` (the product form of [Plan tables of long
+  lines from a few exact values](@ref)); these products are within ``2.2 \cdot 10^{-32}`` of
+  256-bit values. The double-`Float64` arithmetic is built from the error-free transformations
+  TwoSum (Møller, 1965; Knuth), FastTwoSum (Dekker, 1971) and the exact error of a product from an
+  FMA. Wider types compute one `BigFloat` `cispi` per entry. All `BigFloat` work uses
+  `precision(T) + 64` bits, and at least 256.
+- **Smaller local radices.** The power-of-two part of a local chain uses radices of at most 4
+  (`GENERIC_RMAX`, stored in the plan's `Limits.rmax`), and each factor 3 is a stage of its own
+  (no radix 9). In 5-smooth lengths with a factor 5, a power-of-two part of at least 8 uses
+  radix 2, because the radix-5 stage sets the number of threads of the pass.
+- **Passes that fit the workgroup memory.** A pass of 1024 or 2048 points is used only if that
+  many values fit in the workgroup memory (a complex `Float32x3` value takes 24 bytes, so 1365
+  fit in 32 KB). On backends that report no limits, the plans count on 32 KB.
+- **Bluestein instead of Rader.** Rader's kernel stores its index permutation in the element
+  type, so these types use Bluestein's algorithm for those lengths. On CUDA they use
+  KernelAbstractions' launches instead of the raw kernels.
+
+**Why.** Apple GPUs have no `Float64`. There, double-word types give more than single
+precision: they store a value as the unevaluated sum of two `Float32` values (MultiFloats.jl's
+`Float32x2` has about 48 bits, `Float32x3` about 70). The kernels were already generic in the
+element type, but all tables and constants came from `Float64`, which limited the error of
+`Float32x3` to about ``10^{-16}``.
+
+**Measurements** on an Apple M4 Max GPU. The error is the relative 2-norm against FFTL's generic
+`Float64x2` transform or against `Float64` FFTW (complex, real and real-to-real transforms, 101 to
+4096² points; for `Float32x3`, 101 points to 32³). The time ratio to `Float32` is for 64³ to 4096²
+and 2²⁰ points. The radix rules were compared in interleaved A/B runs, with one process per
+variant and four rounds: the limit on the largest radix on the 23 sizes of
+`bench/harness/heldout.txt`, and the rules for radix 9 and radix 2 on sizes drawn by
+`bench/harness/make_heldout.jl` (seed 20261214). The table gives the geometric mean of the ratios
+of the medians, with their range or, for the radix limit, the best case. The A/A ratios were
+within 0.96–1.03 (0.99–1.24 for the `Float32x3` runs of the radix limit).
+
+| | `Float32x2` | `Float32x3` |
+|---|---|---|
+| error | ``3.6 \cdot 10^{-15}`` – ``1.2 \cdot 10^{-14}`` | ``1.1`` – ``2.4 \cdot 10^{-22}`` |
+| time / `Float32` | 2.1 – 5.4 | 5.6 – 17 |
+| largest radix 4 / 16 (the `Float32` rule), c2c | 0.79 (best 0.32) | 0.71 (best 0.26) |
+| radix-9 and radix-2 rules / radix-4 rule, c2c | 0.935 (0.67–1.02) | 0.854 (0.59–1.06) |
+| radix-9 and radix-2 rules / radix-4 rule, r2c | 0.919 (0.65–1.09) | |
+
+At each size of the time measurements, `Float32x2` on the GPU was faster than FFTL's `Float64`
+plans on all CPU threads of the same machine (4096²: 6.07 against 11.3 ms). Three sizes became
+slower. With radix 4, 104 took 1.05 (`Float32x2`) and 1.09 (`Float32x3`) times as long, and
+139×117×156 took 1.04 times as long (`Float32x2`). Without radix 9, 306 = 2·9·17 took 1.02 to
+1.09 times as long, because its radix-17 stage sets the threads.
+
+**Not done.** Pass rules of their own: the passes follow the `Float32` rules, and for 160³ no
+other split, workgroup size or layout was faster. Bluestein in one kernel keeps the `Float32`
+chains. These types have no Rader kernel. CUDA, ROCm and oneAPI are not tested.
+
 ## GPU: in-place plans keep their output array
 
 **Decision (2026-12-17).** `InplacePlan` of a GPU plan (KernelAbstractions: `KAPlan`, `KAR2RPlan`

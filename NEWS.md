@@ -19,6 +19,15 @@
   that run Bluestein's or Rader's algorithm in one kernel along a dimension failed with
   an `AssertionError` (`Float32` 400×113×139 on an Apple M4 Max). The arrays next to those kernels
   now stay unpadded.
+- GPU plans take floating-point element types other than `Float32` and `Float64`. This holds
+  for `plan_ka`, `plan_ka_rfft`, `plan_ka_brfft`, `plan_ka_r2r`, and for `plan_fft` & co. on GPU
+  arrays. A type qualifies if it is an isbits type of the generic path (not `Float16`), converts
+  from `BigFloat` and has a method of `precision`. Double-word types such as MultiFloats.jl's
+  `Float32x2` give about 48 bits on GPUs that have no `Float64`. The twiddle tables and kernel
+  constants of these types are computed beyond `Float64`, so that the error is that of the type
+  (`Float32x3`: about 2e-22). Their local chains use radices up to 4 and no radix 9, and their
+  passes fit in the workgroup memory. Lengths that take Rader's algorithm in `Float32` take
+  Bluestein's. `Float32` and `Float64` plans are unchanged.
 
 ## 0.3.5
 
