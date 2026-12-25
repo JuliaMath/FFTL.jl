@@ -34,7 +34,11 @@ retype(x, T) = x
 # Generated kernels live here: KernelAbstractions' macros and the codelet operations in scope.
 module Kernels
   using KernelAbstractions
-  import FFTL: fcadd90, fcadd270, ccmul, cconst
+  import FFTL: fcadd90, fcadd270, ccmul, cconst, itembase, loaditem, storeitem!
+  # The raw CUDA kernels read their sources through Base.Experimental.Const (ld.global.nc): device
+  # arrays, and arrays of other types that define a method for it. Other arrays are read as they
+  # are. The check is resolved when the kernel compiles.
+  @inline readonly(a) = hasmethod(Base.Experimental.Const, Tuple{typeof(a)}) ? Base.Experimental.Const(a) : a
   # padded layout (n1, pad): logical index l at l + pad ⌊l / n1⌋
   @inline padmap(l, n1, pad) = l + pad * (l ÷ n1)
   # selected lines of a full array (LineMap, see line_layout): the compact index l splits into
@@ -416,7 +420,6 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     # DCT-III/DST-III in a one-pass plan (lanes are whole lines): stage the real lines in workgroup
     # memory first, so that the four inputs of C_K are read from global memory once, not twice
     spre = rpre && 4 <= rhook <= 5 && R == N
-    Lout = dct && !dct1 ? 2N : N + 1     # output line length of the post hook
     # the hooks read the user's input (first pass) and write the user's output (last pass): both
     # unpadded; padded intermediates in between are fine
     @assert rhook == 0 || ((E == 1 || dct) && Nx == 0 && Ny == 0 && !crossing)
@@ -430,6 +433,13 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     ebits = cld(8 * sizeof(Int) - leading_zeros(N - 1), TWLEV)
     offw = local_twcount(R, rs)
     I(v) = Int32(v)
+    # the user's arrays at the hooks: batch item o (E columns of lines of hl elements, E apart)
+    # through FFTL.itembase/loaditem/storeitem!; a workgroup's lanes lie in item ob (xib, yib: its
+    # bases), batch lanes each in its own item
+    hl = rhook in (1, 8) ? N + 1 : 2N
+    LI = E * hl
+    xitem(o) = batchlanes ? :(itembase(x, $o, $(I(LI)))) : :xib
+    yitem(o) = batchlanes ? :(itembase(y, $o, $(I(LI)))) : :yib
     function twid(t)
       f = [:(@inbounds tw[$(I(offw + 1 + (i << ebits))) + ((t >> $(I(i * ebits))) & $(I((1 << ebits) - 1)))]) for i in 0:TWLEV-1]
       :(t = $t; v = ccmul(v, $(foldl((a, b) -> :(ccmul($a, $b)), f))))
@@ -437,19 +447,19 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     lb(i) = :(buf[$i + one(Int32)])
     # c2r: element ii of the input Z of line `line`, from the half spectrum X (N + 1 per line)
     rload(line, ii) = quote
-      rxl = $line * $(I(N + 1)); rii = $ii
-      rxa = @inbounds x[rxl + rii + one(Int32)]; rxb = @inbounds x[rxl + $(I(N)) - rii + one(Int32)]
+      rxl = $(xitem(line)); rii = $ii
+      rxa = loaditem(x, rxl, rii); rxb = loaditem(x, rxl, $(I(N)) - rii)
       rii == zero(Int32) ? complex(real(rxa) + real(rxb), real(rxa) - real(rxb)) :
         (rxa + conj(rxb)) + ccmul(@inbounds(cin[rii + one(Int32)]), rxa - conj(rxb))
     end
     # DCT-II/DST-II: element ii of z of line `line` from the real line (length 2N)
-    dload(line, ii) = dloadb(:($line * $(I(2N))), ii)
-    # the same from the offset `base` of the line, elements E apart
-    dloadb(base, ii) = quote
-      dxl = $base; dja = Int32(2) * $ii; djb = dja + one(Int32)
+    dload(line, ii) = dloadb(xitem(line), I(0), ii)
+    # the same from column `col` of the item with base `ib`, elements E apart
+    dloadb(ib, col, ii) = quote
+      dxl = $ib; dxc = $col; dja = Int32(2) * $ii; djb = dja + one(Int32)
       dra = dja < $(I(N)) ? Int32(2) * dja : Int32(2) * ($(I(2N - 1)) - dja) + one(Int32)
       drb = djb < $(I(N)) ? Int32(2) * djb : Int32(2) * ($(I(2N - 1)) - djb) + one(Int32)
-      dva = @inbounds x[dxl + $(I(E)) * dra + one(Int32)]; dvb = @inbounds x[dxl + $(I(E)) * drb + one(Int32)]
+      dva = loaditem(x, dxl, dxc + $(I(E)) * dra); dvb = loaditem(x, dxl, dxc + $(I(E)) * drb)
       $(dst ? :(complex(dja < $(I(N)) ? dva : -dva, djb < $(I(N)) ? dvb : -dvb)) : :(complex(dva, dvb)))
     end
     xload(line, ii) = dct ? dload(line, ii) : rload(line, ii)
@@ -470,13 +480,13 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     rpair(K, zk, zm) = dct1 ? ipair(K, zk, zm) : dct ? dpair(K, zk, zm) : quote
       rK = $K; rzk = $zk; rzm = conj($zm)
       rh = (rzk + rzm) * $(T(0.5)); rd = ccmul(@inbounds(cout[rK + one(Int32)]), rzk - rzm)
-      @inbounds y[ryl + rK + one(Int32)] = rh + rd
-      @inbounds y[ryl + $(I(N)) - rK + one(Int32)] = conj(rh - rd)
+      storeitem!(y, ryl, ryc + rK, rh + rd)
+      storeitem!(y, ryl, ryc + $(I(N)) - rK, conj(rh - rd))
     end
     rzero(zk) = dct1 ? izero(zk) : dct ? dzero(zk) : quote
       rz0 = $zk
-      @inbounds y[ryl + one(Int32)] = complex(real(rz0) + imag(rz0), zero($T))
-      @inbounds y[ryl + $(I(N + 1))] = complex(real(rz0) - imag(rz0), zero($T))
+      storeitem!(y, ryl, ryc, complex(real(rz0) + imag(rz0), zero($T)))
+      storeitem!(y, ryl, ryc + $(I(N)), complex(real(rz0) - imag(rz0), zero($T)))
     end
     # DCT-II/DST-II: R_K and R_(N-K) as X_K, X_(N-K) above, then four real outputs (two when
     # K = N - K, written twice with the same values)
@@ -485,52 +495,58 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
       rh = (rzk + rzm) * $(T(0.5)); rd = ccmul(@inbounds(cout[rK + one(Int32)]), rzk - rzm)
       du = ccmul(@inbounds(cin[rK + one(Int32)]), rh + rd)
       dv = ccmul(@inbounds(cin[$(I(N)) - rK + one(Int32)]), conj(rh - rd))
-      @inbounds y[ryl + $(I(E)) * $(didx(:rK)) + one(Int32)] = 2real(du)
-      @inbounds y[ryl + $(I(E)) * $(didx(:($(I(2N)) - rK))) + one(Int32)] = -2imag(du)
-      @inbounds y[ryl + $(I(E)) * $(didx(:($(I(N)) - rK))) + one(Int32)] = 2real(dv)
-      @inbounds y[ryl + $(I(E)) * $(didx(:($(I(N)) + rK))) + one(Int32)] = -2imag(dv)
+      storeitem!(y, ryl, ryc + $(I(E)) * $(didx(:rK)), 2real(du))
+      storeitem!(y, ryl, ryc + $(I(E)) * $(didx(:($(I(2N)) - rK))), -2imag(du))
+      storeitem!(y, ryl, ryc + $(I(E)) * $(didx(:($(I(N)) - rK))), 2real(dv))
+      storeitem!(y, ryl, ryc + $(I(E)) * $(didx(:($(I(N)) + rK))), -2imag(dv))
     end
     # DCT-I: real parts of X_K and X_(N-K) (real lines of N + 1, elements E apart)
     ipair(K, zk, zm) = quote
       rK = $K; rzk = $zk; rzm = conj($zm)
       rh = (rzk + rzm) * $(T(0.5)); rd = ccmul(@inbounds(cout[rK + one(Int32)]), rzk - rzm)
-      @inbounds y[ryl + $(I(E)) * rK + one(Int32)] = real(rh + rd)
-      @inbounds y[ryl + $(I(E)) * ($(I(N)) - rK) + one(Int32)] = real(rh - rd)
+      storeitem!(y, ryl, ryc + $(I(E)) * rK, real(rh + rd))
+      storeitem!(y, ryl, ryc + $(I(E)) * ($(I(N)) - rK), real(rh - rd))
     end
     izero(zk) = quote
       rz0 = $zk
-      @inbounds y[ryl + one(Int32)] = real(rz0) + imag(rz0)
-      @inbounds y[ryl + $(I(E * N)) + one(Int32)] = real(rz0) - imag(rz0)
+      storeitem!(y, ryl, ryc, real(rz0) + imag(rz0))
+      storeitem!(y, ryl, ryc + $(I(E * N)), real(rz0) - imag(rz0))
     end
     dzero(zk) = quote
       rz0 = $zk
-      @inbounds y[ryl + $(I(E)) * $(didx(:(zero(Int32)))) + one(Int32)] = 2 * (real(rz0) + imag(rz0))
-      @inbounds y[ryl + $(I(E)) * $(didx(I(N))) + one(Int32)] = 2 * real(@inbounds cin[$(I(N + 1))]) * (real(rz0) - imag(rz0))
+      storeitem!(y, ryl, ryc + $(I(E)) * $(didx(:(zero(Int32)))), 2 * (real(rz0) + imag(rz0)))
+      storeitem!(y, ryl, ryc + $(I(E)) * $(didx(I(N))), 2 * real(@inbounds cin[$(I(N + 1))]) * (real(rz0) - imag(rz0)))
     end
-    # hooks 4–7: complex element at logical address A (lines of N, E apart) → line offset of the
-    # real arrays (lines of 2N) and element K
-    asplit(A) = quote
+    # hooks 4–8: complex element at logical address A (lines of N, E apart) of array `a` →
+    # element K of column ae of item ao with base ab (see xitem). Unless lanes are batch items,
+    # ao is the workgroup's ob, whose base is at hand; arem comes from the division all the same:
+    # with arem = A - obase a DCT-III of 4096 took 4 more registers and 3 % longer (RTX A6000)
+    asplit(A, a) = quote
       ao = $A ÷ $(I(E * N)); arem = $A - ao * $(I(E * N)); aK = arem ÷ $(I(E)); ae = arem - aK * $(I(E))
-      abase = ao * $(I(E * 2N)) + ae
+      ab = $(batchlanes ? :(itembase($a, ao, $(I(LI)))) : a === :x ? :xib : :yib)
+    end
+    # the same for element K of column e of batch item o
+    aitem(o, e, K, a) = quote
+      ae = $e; aK = $K; ab = $(a === :x ? xitem(o) : yitem(o))
     end
     ayv(j) = quote   # real input element j (reversed for DST-III), zero at 2N
       ayj = $j
-      ayj >= $(I(2N)) ? zero($T) : @inbounds x[abase + $(I(E)) * $(dst ? :($(I(2N - 1)) - ayj) : :ayj) + one(Int32)]
+      ayj >= $(I(2N)) ? zero($T) : loaditem(x, ab, ae + $(I(E)) * $(dst ? :($(I(2N - 1)) - ayj) : :ayj))
     end
-    aload(A) = dct1 ? quote
-      ao = $A ÷ $(I(E * N)); arem = $A - ao * $(I(E * N)); aK = arem ÷ $(I(E)); ae = arem - aK * $(I(E))
-      abase = ao * $(I(E * (N + 1))) + ae
+    # element K of the input (`at`: asplit or aitem of it)
+    aload(at) = dct1 ? quote
+      $at
       ai = Int32(2) * aK; aj = ai + one(Int32)
       ai = ai <= $(I(N)) ? ai : $(I(2N)) - ai; aj = aj <= $(I(N)) ? aj : $(I(2N)) - aj
-      complex(@inbounds(x[abase + $(I(E)) * ai + one(Int32)]), @inbounds(x[abase + $(I(E)) * aj + one(Int32)]))
+      complex(loaditem(x, ab, ae + $(I(E)) * ai), loaditem(x, ab, ae + $(I(E)) * aj))
     end : rhook <= 5 ? quote
-      $(asplit(A))
+      $at
       ccmul(@inbounds(cin[aK + one(Int32)]), complex($(ayv(:aK)), -$(ayv(:($(I(2N)) - aK))))) +
         ccmul(@inbounds(cout[aK + one(Int32)]), complex($(ayv(:($(I(N)) - aK))), $(ayv(:($(I(N)) + aK)))))
     end : quote
-      $(asplit(A))
-      axe = @inbounds x[abase + $(I(E)) * (Int32(2) * aK) + one(Int32)]
-      axo = @inbounds x[abase + $(I(E)) * ($(I(2N - 1)) - Int32(2) * aK) + one(Int32)]
+      $at
+      axe = loaditem(x, ab, ae + $(I(E)) * (Int32(2) * aK))
+      axo = loaditem(x, ab, ae + $(I(E)) * ($(I(2N - 1)) - Int32(2) * aK))
       ccmul(complex(axe, $(dst ? :axo : :(-axo))), $(raw ? :(cispi($T(aK) / $T($(2N)))) : :(@inbounds cin[aK + one(Int32)])))
     end
     # staged DCT-III/DST-III: element K of lane l is C_K from the lane's real line y, held as
@@ -552,17 +568,17 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     rput(q, val) = quote
       aq = $q; ar = $val
       aj = aq < $(I(N)) ? Int32(2) * aq : Int32(2) * ($(I(2N - 1)) - aq) + one(Int32)
-      @inbounds y[abase + $(I(E)) * aj + one(Int32)] = $(dst ? :(isodd(aj) ? -ar : ar) : :ar)
+      storeitem!(y, ab, ae + $(I(E)) * aj, $(dst ? :(isodd(aj) ? -ar : ar) : :ar))
     end
     aout(j) = dst && rhook >= 6 ? :($(I(2N - 1)) - $j) : j
     astore(A, v) = rhook <= 5 ? quote
-      $(asplit(A)); av = $v
+      $(asplit(A, :y)); av = $v
       $(rput(:(Int32(2) * aK), :(real(av))))
       $(rput(:(Int32(2) * aK + one(Int32)), :(imag(av))))
     end : quote
-      $(asplit(A)); aw = ccmul($(raw ? :(cispi(($T(4) * $T(aK) + one($T)) / $T($(8N)))) : :(@inbounds(cout[aK + one(Int32)]))), $v)
-      @inbounds y[abase + $(I(E)) * $(aout(:(Int32(2) * aK))) + one(Int32)] = 2real(aw)
-      @inbounds y[abase + $(I(E)) * $(aout(:($(I(2N - 1)) - Int32(2) * aK))) + one(Int32)] = 2imag(aw)
+      $(asplit(A, :y)); aw = ccmul($(raw ? :(cispi(($T(4) * $T(aK) + one($T)) / $T($(8N)))) : :(@inbounds(cout[aK + one(Int32)]))), $v)
+      storeitem!(y, ab, ae + $(I(E)) * $(aout(:(Int32(2) * aK))), 2real(aw))
+      storeitem!(y, ab, ae + $(I(E)) * $(aout(:($(I(2N - 1)) - Int32(2) * aK))), 2imag(aw))
     end
     # final store of v at logical address A (through the element-wise post hook if any)
     ystore(A) = apost ? astore(A, :v) : :(@inbounds y[padmap($A, $(PY[1]), $(PY[2])) + one(Int32)] = v)
@@ -608,9 +624,11 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
           idx = tid + $(I(W * i))
           if idx < $(I(nel))
             $(E == 1 ? :((k, l) = (idx % $(I(R)), idx ÷ $(I(R)))) : :((l, k) = (idx % $(I(G)), idx ÷ $(I(G)))))
-            $(asplit(batchlanes ? :(xbase + l * $(I(R)) + k) : :(xbase + l + $(I(ies)) * k)))
-            @inbounds $(lb(:(l + $(I(G)) * k))) = complex(x[abase + $(I(E)) * (Int32(2) * k) + one(Int32)],
-                                                         x[abase + $(I(E)) * (Int32(2) * k + one(Int32)) + one(Int32)])
+            # (batch lanes: the split of the address, which compiles to more registers and fewer
+            # warps; on an H100 the kernel took 4 % longer with aitem, back to back)
+            $(batchlanes ? asplit(:(xbase + l * $(I(R)) + k), :x) : aitem(:ob, :(b0 + l), :k, :x))
+            @inbounds $(lb(:(l + $(I(G)) * k))) = complex(loaditem(x, ab, ae + $(I(E)) * (Int32(2) * k)),
+                                                         loaditem(x, ab, ae + $(I(E)) * (Int32(2) * k + one(Int32))))
           end
         end)
       end
@@ -635,7 +653,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
           idx = tid + $(I(W * i))
           if idx < $(I(nel))
             j = idx % $(I(R)); l = idx ÷ $(I(R))
-            $(rpre && ahook ? :($(lb(:(l + $(I(G)) * j))) = $(aload(:(xbase + idx)))) :
+            $(rpre && ahook ? :($(lb(:(l + $(I(G)) * j))) = $(aload(aitem(:(b0 + l), I(0), :j, :x)))) :
               rpre ? :($(lb(:(l + $(I(G)) * j))) = $(xload(:(b0 + l), :j))) :
               Nx == 0 ? :(@inbounds $(lb(:(l + $(I(G)) * j))) = x[padmap(xbase + idx, $(PX[1]), $(PX[2])) + one(Int32)]) :
               rader ? :(@inbounds $(lb(:(l + $(I(G)) * j))) = x[$(xr(:($(rbase(:l)) + $(rpin(:j))))) + one(Int32)]) :
@@ -683,10 +701,10 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
                 bfirst ? :(ccmul($(lb(:($qc + $(I(st)) * ($pc + $(I((j - 1) * mm)))))), cout[$pc + $(I((j - 1) * mm + 1))])) :
                 first && spre ? sload(qc, :($pc + $(I((j - 1) * mm)))) :
                 !fload ? lb(:($qc + $(I(st)) * ($pc + $(I((j - 1) * mm))))) :
-                rpre && ahook ? aload(:(xbase + $qc + $(I(ies)) * ($pc + $(I((j - 1) * mm))))) :
+                rpre && ahook ? aload(asplit(:(xbase + $qc + $(I(ies)) * ($pc + $(I((j - 1) * mm)))), :x)) :
                 rpre && E > 1 ? quote   # lane b0 + q = e + E p: column e, element p + m t
                   dgl = b0 + $qc; dgt = $pc + $(I((j - 1) * mm)); dgp = dgl ÷ $(I(E))
-                  $(dloadb(:(ob * $(I(E * 2N)) + dgl - dgp * $(I(E))), :(dgp + $(I(m)) * dgt)))
+                  $(dloadb(:xib, :(dgl - dgp * $(I(E))), :(dgp + $(I(m)) * dgt)))
                 end :
                 rpre ? xload(:ob, :(b0 + $qc + $(I(ies)) * ($pc + $(I((j - 1) * mm))))) :
                 ppost && s > 1 && E > 1 ? :(x[padmap(obase + $(rlaneE(qc)) + $(I(ies)) * ($pc + $(I((j - 1) * mm))), $(PX[1]), $(PX[2])) + one(Int32)]) :
@@ -828,7 +846,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
               # neighbouring threads take neighbouring columns, so that their stores coalesce)
               $(E == 1 ? :((k, l) = (idx % $(I(R ÷ 2 + 1)), idx ÷ $(I(R ÷ 2 + 1)))) :
                          :((l, k) = (idx % $(I(G)), idx ÷ $(I(G)))))
-              ryl = $(E == 1 ? :((ob + b0 + l) * $(I(Lout))) : :(ob * $(I(E * Lout)) + b0 + l))
+              $(E == 1 ? :(ryl = $(yitem(:(ob + b0 + l))); ryc = zero(Int32)) : :(ryl = yib; ryc = b0 + l))
               if k == zero(Int32)
                 $(rzero(lb(:l)))
               else
@@ -838,7 +856,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
               # front column l (q = qf) element k pairs with lane H + l (q = s - qf) element R - 1 - k
               l = idx % $(I(H)); k = idx ÷ $(I(H))
               dg = b0 ÷ $(I(G)); dqf = dg ÷ $(I(EB)); deb = dg - dqf * $(I(EB))
-              ryl = ob * $(I(E * Lout)) + deb * $(I(H)) + l
+              ryl = yib; ryc = deb * $(I(H)) + l
               if dqf == zero(Int32)
                 if k == zero(Int32)
                   $(rzero(lb(:l)))
@@ -854,7 +872,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
             end : quote
               # front lane l (q = b0/2 + l) element k pairs with lane H + l element R - 1 - k
               l = idx % $(I(H)); k = idx ÷ $(I(H))
-              ryl = ob * $(I(Lout))
+              ryl = yib; ryc = zero(Int32)
               if b0 == zero(Int32) && l == zero(Int32)
                 # q = 0: elements k, R - k; q = s/2: elements k, R - 1 - k
                 if k == zero(Int32)
@@ -903,6 +921,8 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
       pss = p0 * $(I(s))
       xob = ob * $(I(E * (xreal ? Nx + 1 : Nx)))
       yob = ob * $(I(E * Ny))
+      $(rpre && !batchlanes ? :(xib = itembase(x, ob, $(I(LI)))) : nothing)
+      $(rpost && !batchlanes ? :(yib = itembase(y, ob, $(I(LI)))) : nothing)
       VT = Complex{$T}
     end
     if dyn || raw
@@ -912,7 +932,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
           tid = CUDA.threadIdx().x % Int32 - Int32(1)
           grp = CUDA.blockIdx().x % Int32 - Int32(1)
           assume(Int32(0) <= tid < $(Int32(W))); assume(Int32(0) <= grp < $(Int32(ngmax)))
-          $(dyn ? nothing : :((x, tw, cin, cout) = map(Base.Experimental.Const, (x, tw, cin, cout))))
+          $(dyn ? nothing : :((x, tw, cin, cout) = map(readonly, (x, tw, cin, cout))))
           $(idxpre.args...)
           buf = $(dyn ? :(CUDA.CuDynamicSharedArray(Complex{$T}, ($nbuf,))) : :(CUDA.CuStaticSharedArray(Complex{$T}, ($nbuf,))))
           $((unsync(e) for e in body)...)
@@ -1427,7 +1447,7 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
       ya = sp.dst === :y ? ((get(sp, :post, false) && get(sp, :rh, 0) >= 2) || pkm in (:dct2, :dst2, :c2r, :c2re, :dct2e, :dst2e) ? rD : dD) : d1
       xa = sp.src === :y ? dD : sp.src === :x ? ((get(sp, :pre, false) && get(sp, :rh, 0) >= 2) || get(sp, :xreal, false) || pkm in (:r2c, :dct2, :dst2, :r2ce, :dct2e, :dst2e) ? rD : dD) : d1
       kk = Base.invokelatest(dcc, k, ya, xa, tw, tw, tw, bytes, bytes > 0 ? 0 : W)
-      push!(steps, (RawLaunch(kk, W, groups, bytes, (ya, xa, tw, sp.cin, sp.cout), cu), groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
+      push!(steps, (RawLaunch(kk, W, groups, bytes, (ya, xa, tw, sp.cin, sp.cout), cu.cudaconvert, cu.stream), groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
     else
       kk = Base.invokelatest(k, backend, W)
       push!(steps, (kk, groups * W, tw, sp.cin, sp.cout, sp.src, sp.dst))
@@ -1476,9 +1496,11 @@ default_pad(dims, region, T, prof = :apple, lim = LIM0) = prof === :apple && len
 # A raw CUDA pass with its parameter block built at plan time: the kernel state and the five
 # arguments, of which each call rewrites y and x only. CUDA.jl's call path converts, boxes and
 # registers every argument and sets launch attributes per launch, about 2 µs on an A6000, as
-# much as the whole kernel of a small transform. Without these CUDA.jl internals, or for
-# arguments of other types than the plan's arrays (views), the pass is launched through the
-# kernel object.
+# much as the whole kernel of a small transform. Without these CUDA.jl internals the pass is
+# launched through the kernel object. Arguments of other device types than the plan's arrays
+# (array types whose getindex and setindex! map the transform's elements to memory, which act as
+# load and store hooks) get the pass compiled for their types, once per type, with a parameter
+# block of its own.
 struct RawLaunch{K,F,A,B,C,L,S}
   kern::K                      # CUDA.jl HostKernel
   fun::F                       # its CuFunction
@@ -1493,16 +1515,19 @@ struct RawLaunch{K,F,A,B,C,L,S}
   conv::C                      # cudaconvert
   launch::L                    # cuLaunchKernel
   stream::S                    # current stream
+  other::Dict{Any,Any}         # the pass for other argument types: by their device types (y, x),
+                               # a RawLaunch (fast path), or else by all five, a HostKernel
 end
 
-function RawLaunch(kern, W, groups, bytes, args, cu)
+# `conv`, `stream`: CUDA.jl's cudaconvert and stream
+function RawLaunch(kern, W, groups, bytes, args, conv, stream)
   lib = parentmodule(typeof(kern))
   fast = isdefined(lib, :cuLaunchKernel) && hasfield(typeof(kern), :state) && hasfield(typeof(kern), :fun)
-  ry = Ref(cu.cudaconvert(args[1])); rx = Ref(cu.cudaconvert(args[2]))
-  refs = Any[fast ? Ref(kern.state) : Ref(nothing); ry; rx; [Ref(cu.cudaconvert(a)) for a in args[3:end]]]
+  ry = Ref(conv(args[1])); rx = Ref(conv(args[2]))
+  refs = Any[fast ? Ref(kern.state) : Ref(nothing); ry; rx; [Ref(conv(a)) for a in args[3:end]]]
   RawLaunch(kern, fast ? kern.fun : nothing, W, groups, bytes, ry, rx, refs,
-            Ptr{Cvoid}[Base.unsafe_convert(Ptr{Cvoid}, r) for r in refs], fast, cu.cudaconvert,
-            fast ? lib.cuLaunchKernel : nothing, cu.stream)
+            Ptr{Cvoid}[Base.unsafe_convert(Ptr{Cvoid}, r) for r in refs], fast, conv,
+            fast ? lib.cuLaunchKernel : nothing, stream, Dict{Any,Any}())
 end
 
 # A real array where the pass reads or writes complex values (r2c and c2r lines of even length
@@ -1513,14 +1538,40 @@ ascomplex(a, ::Type{D}) where {D} = eltype(a) <: Real && eltype(D) <: Complex ? 
 function launch_raw!(r::RawLaunch{K,F,A,B}, y, x, tw, cin, cout) where {K,F,A,B}
   if r.fast
     a = ascomplex(r.conv(y), A); b = ascomplex(r.conv(x), B)
-    if a isa A && b isa B
-      r.ry[] = a; r.rx[] = b
-      GC.@preserve r y x r.launch(r.fun, r.groups, 1, 1, r.W, 1, 1, r.bytes, r.stream(), r.ptrs, C_NULL)
-      return
-    end
+    a isa A && b isa B ? launch_block!(r, a, b, y, x) : launch_block!(other_launch(r, a, b, tw, cin, cout), a, b, y, x)
+    return
   end
-  r.kern(ascomplex(y, A), ascomplex(x, B), tw, cin, cout; threads = r.W, blocks = r.groups, shmem = r.bytes)
+  y = ascomplex(y, A); x = ascomplex(x, B)
+  k = r.conv(y) isa A && r.conv(x) isa B ? r.kern : other_kernel(r, y, x, tw, cin, cout)
+  k(y, x, tw, cin, cout; threads = r.W, blocks = r.groups, shmem = r.bytes)
   return
+end
+
+# launch the pass of `r` with device arrays a (y) and b (x) of its types: y and x, the arrays
+# they come from, are kept alive until the launch is queued
+function launch_block!(r::RawLaunch{K,F,A,B}, a::A, b::B, y, x) where {K,F,A,B}
+  r.ry[] = a; r.rx[] = b
+  GC.@preserve r y x r.launch(r.fun, r.groups, 1, 1, r.W, 1, 1, r.bytes, r.stream(), r.ptrs, C_NULL)
+  return
+end
+
+# the pass of `r` compiled for device arrays a (y) and b (x) of other types, with its own
+# parameter block
+function other_launch(r::RawLaunch, a, b, tw, cin, cout)
+  get!(r.other, (typeof(a), typeof(b))) do
+    dcc = Base.invokelatest(getfield, Kernels, :cuda_dyn_compile)
+    k = Base.invokelatest(dcc, r.kern.f, a, b, tw, cin, cout, r.bytes, r.bytes > 0 ? 0 : r.W)
+    RawLaunch(k, r.W, r.groups, r.bytes, (a, b, tw, cin, cout), r.conv, r.stream)
+  end
+end
+
+# the pass of `r` compiled for the device types of these arguments (CUDA.jl's call path)
+function other_kernel(r::RawLaunch, args...)
+  tt = Tuple{map(a -> typeof(r.conv(a)), args)...}
+  get!(r.other, tt) do
+    dcc = Base.invokelatest(getfield, Kernels, :cuda_dyn_compile)
+    Base.invokelatest(dcc, r.kern.f, args..., r.bytes, r.bytes > 0 ? 0 : r.W)
+  end
 end
 
 # `sc`: the plan's buffers as a NamedTuple of scratch views (plans without own buffers)
