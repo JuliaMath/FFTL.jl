@@ -1,29 +1,7 @@
 # News
 
-## Unreleased
+## 0.3.6
 
-- GPU plans of the same lines for another number of batch items reuse their kernels and, on
-  CUDA, the compiled functions, except where a kernel's code depends on the number (Bluestein's
-  and Rader's lines, ragged lanes, packed real lines). A new number of batch items compiles
-  only when it needs a new shape of workgroup: on an RTX A6000, DCT-IIs of four lengths took
-  2.1 to 2.9 s to plan and run for each new number of lines, and after the first few numbers
-  now take no compilation.
-- On CUDA, plans transform arrays of other types than their own (wrappers of `CuArray`s, or
-  arrays that keep their elements elsewhere): the passes compile for each new combination of
-  argument types on the first call with it, and launch through a parameter block of their own
-  (2.6 µs of host time per call on an RTX A6000, against 4.3 µs through CUDA.jl's call path).
-  See "Arrays of other types" in the GPU how-to.
-- In-place plans of GPU arrays (`plan_fft!`, `plan_bfft!`, `plan_ifft!`, and `plan_r2r!` of real
-  arrays) keep their output array from the first call on, instead of a new device array per call:
-  0.33 to 0.70 of the time on an Apple M4 Max (`Float32`, 64³ to 4096², 2²⁰; 4096 points a tie).
-  The kept array has the size of the input (the inverse plan keeps its own), and as with the
-  plans' own buffers, one such plan should not run on two tasks at once. CPU plans and
-  `plan_dct!`, `plan_idct!` are unchanged.
-- Fixed: GPU plans whose intermediate arrays take the padded layout (on Apple GPUs beyond 5/6 of
-  the system level cache, or from half of it with a power-of-two stride; or with `pad > 0`) and
-  that run Bluestein's or Rader's algorithm in one kernel along a dimension failed with
-  an `AssertionError` (`Float32` 400×113×139 on an Apple M4 Max). The arrays next to those kernels
-  now stay unpadded.
 - GPU plans take floating-point element types other than `Float32` and `Float64`. This holds
   for `plan_ka`, `plan_ka_rfft`, `plan_ka_brfft`, `plan_ka_r2r`, and for `plan_fft` & co. on GPU
   arrays. A type qualifies if it is an isbits type of the generic path (not `Float16`), converts
@@ -32,7 +10,33 @@
   constants of these types are computed beyond `Float64`, so that the error is that of the type
   (`Float32x3`: about 2e-22). Their local chains use radices up to 4 and no radix 9, and their
   passes fit in the workgroup memory. Lengths that take Rader's algorithm in `Float32` take
-  Bluestein's. `Float32` and `Float64` plans are unchanged.
+  Bluestein's. `Float32` and `Float64` plans are unchanged (#84).
+- On CUDA, plans transform arrays of other types than their own (wrappers of `CuArray`s, or
+  arrays that keep their elements elsewhere): the passes compile for each new combination of
+  argument types on the first call with it, and launch through a parameter block of their own
+  (2.6 µs of host time per call on an RTX A6000, against 4.3 µs through CUDA.jl's call path).
+  See "Arrays of other types" in the GPU how-to (#86).
+- GPU plans of the same lines for another number of batch items reuse their kernels and, on
+  CUDA, the compiled functions, except where a kernel's code depends on the number (Bluestein's
+  and Rader's lines, ragged lanes, packed real lines). A new number of batch items compiles
+  only when it needs a new shape of workgroup: on an RTX A6000, DCT-IIs of four lengths took
+  2.1 to 2.9 s to plan and run for each new number of lines, and after the first few numbers
+  now take no compilation (#85).
+- In-place plans of GPU arrays (`plan_fft!`, `plan_bfft!`, `plan_ifft!`, and `plan_r2r!` of real
+  arrays) keep their output array from the first call on, instead of a new device array per call:
+  0.33 to 0.70 of the time on an Apple M4 Max (`Float32`, 64³ to 4096², 2²⁰; 4096 points a tie).
+  The kept array has the size of the input (the inverse plan keeps its own), and as with the
+  plans' own buffers, one such plan should not run on two tasks at once. CPU plans and
+  `plan_dct!`, `plan_idct!` are unchanged (#83).
+- Generic real plans (`plan_rfft`, `plan_brfft` of element types other than `Float32` and
+  `Float64`, such as `BigFloat`) are type-stable: `*` and `inv` infer their result type. The
+  orthonormal DCT plans (`plan_dct`, `plan_idct`) scale the first slice without allocating on the
+  CPU (#80, #81).
+- Fixed: GPU plans whose intermediate arrays take the padded layout (on Apple GPUs beyond 5/6 of
+  the system level cache, or from half of it with a power-of-two stride; or with `pad > 0`) and
+  that run Bluestein's or Rader's algorithm in one kernel along a dimension failed with
+  an `AssertionError` (`Float32` 400×113×139 on an Apple M4 Max). The arrays next to those kernels
+  now stay unpadded (#82).
 
 ## 0.3.5
 
