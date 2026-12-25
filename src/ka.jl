@@ -7,6 +7,41 @@
 @inline cconst(::Type{Complex{T}}, re, im) where {T} = Complex{T}(re, im)
 
 """
+    FFTL.itembase(a, o, len)
+
+How the GPU kernels of real transforms (`plan_ka_rfft`, `plan_ka_brfft`, `plan_ka_r2r`) read
+their input and write their output where they turn real lines into complex ones and back. The
+lines along the transformed dimension `d` of an array of size `dims` form batch items: item `o`
+(0-based) is the block of `len = prod(dims[1:d])` elements at linear indices `o len` to
+`o len + len - 1`. A kernel asks `itembase(a, o, len)` once for each item it reads or writes
+and then reaches element `r` of the item (0-based, linear index `o len + r`) through
+`loaditem(a, b, r)` and `storeitem!(a, b, r, v)`, `b` being what `itembase` returned. The
+defaults are `b = o len`, `a[b + r + 1]` and `a[b + r + 1] = v`. An array type can define them to
+lay the items out its own way, for example to find an item's place in a table once rather
+than for every element. Such an array still needs linear `getindex` and `setindex!`: the
+kernels that do not cross between real and complex lines (and plans whose hooks do not fit a
+workgroup) use them. The arguments `o`, `len` and `r` are `Int32`.
+
+These three methods are internal, not public: an array type can add methods to them, but they
+may change in any release.
+"""
+@inline itembase(a, o, len) = o * len
+
+"""
+    FFTL.loaditem(a, b, r)
+
+Element `r` of the batch item of `a` whose base is `b`; see [`FFTL.itembase`](@ref).
+"""
+@inline loaditem(a, b, r) = @inbounds a[b + r + one(r)]
+
+"""
+    FFTL.storeitem!(a, b, r, v)
+
+Store `v` as element `r` of the batch item of `a` whose base is `b`; see [`FFTL.itembase`](@ref).
+"""
+@inline storeitem!(a, b, r, v) = (@inbounds a[b + r + one(r)] = v; nothing)
+
+"""
     plan_ka(backend, T, dims, σ; region = 1:length(dims), gmax = 64, radices = nothing, buffers = true, lines = nothing)
 
 DFT plan (σ = -1 forward, +1 unnormalised backward) for arrays of size `dims` with element type

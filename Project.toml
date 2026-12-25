@@ -21,6 +21,7 @@ FFTLKernelAbstractionsExt = "KernelAbstractions"
 
 [compat]
 AbstractFFTs = "1.5"
+Adapt = "4"
 Aqua = "0.8"
 FFTW = "1"
 GPUArraysCore = "0.1, 0.2"
@@ -35,6 +36,7 @@ Test = "1"
 julia = "1.10"
 
 [extras]
+Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
@@ -42,4 +44,4 @@ MultiFloats = "bdf0d083-296b-4888-a5b6-7498122e68a5"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Aqua", "FFTW", "KernelAbstractions", "MultiFloats", "Test"]
+test = ["Adapt", "Aqua", "FFTW", "KernelAbstractions", "MultiFloats", "Test"]
