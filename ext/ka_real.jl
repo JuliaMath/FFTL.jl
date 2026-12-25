@@ -350,7 +350,7 @@ end
 
 # u_j = -i/2 exp(-iπj/m), j = 0…m: the r2c split of a line of length 2m
 r2c_split_table(backend, ::Type{T}, m) where {T} =
-  todevice(backend, [Complex{T}(complex(0, -0.5) * cispi(-j / m)) for j in 0:m])
+  todevice(backend, table(T) do; [complex(0, -0.5) * cpi(T, -j, m) for j in 0:m]; end)
 todevice(backend, v::Vector) =(d = KA.allocate(backend, eltype(v), length(v)); copyto!(d, v); d)
 devzeros(backend, T, dims) = KA.zeros(backend, T, dims...)
 setdim(sz, d, v) = ntuple(i -> i == d ? v : sz[i], length(sz))
@@ -399,7 +399,7 @@ function KARealPlan(backend, ::Type{T}, sz::NTuple{N,Int}, σ::Int; region = 1:N
   L = prod(sz) ÷ n; P = cld(L, 2); S1 = prod(sz[1:d1-1]; init = 1) == 1
   # a single line keeps a 1-D buffer, so that the 1-D pass rules apply (plan_gmax)
   lsz = even ? setdim(sz, d1, n ÷ 2) : L == 1 ? (n,) : S1 ? (n, P) : (P, n)
-  w = todevice(backend, [Complex{T}((σ < 0 ? complex(0, -0.5) : complex(0, 1)) * cispi(2σ * k / n)) for k in 0:h-1])
+  w = todevice(backend, table(T) do; [(σ < 0 ? complex(0, -0.5) : complex(0, 1)) * cpi(T, 2σ * k, n) for k in 0:h-1]; end)
   fuse = even && d1 == 1 && FFTL.factorize(n ÷ 2, KA_MAX_PRIME)[2] == 1
   # odd n with a one-step line plan (one pass along dimension 1, Rader, one-pass Bluestein): packing in its loads and stores
   # (rpack, line.rhook == 9), else the kernels ka_r2co_pre!/post! around it
@@ -532,7 +532,7 @@ mutable struct KAR2RPlan{T,N,B} <: AbstractFFTs.Plan{T}
 end
 
 function r2r_twiddles(::Type{T}, kind::FFTL.R2RKind, n::Int) where {T}
-  e(a, b, d) = [Complex{T}(cispi(-(a * j + b) / d)) for j in 0:n]     # exp(-iπ(a j + b)/d)
+  e(a, b, d) = table(T) do; [cpi(T, -(a * j + b), d) for j in 0:n]; end     # exp(-iπ(a j + b)/d)
   one_ = ones(Complex{T}, n + 1)
   kind == FFTL.REDFT10 && return one_, 2 .* e(1, 0, 2n)
   kind == FFTL.RODFT10 && return one_, 2 .* e(1, 1, 2n)
@@ -564,10 +564,10 @@ function KAFourStep(backend, ::Type{T}, N::Int, P::Int) where {T}
   @assert S * P == N && FFTL.factorize(S, KA_MAX_PRIME)[2] == 1
   pP = KAPlan(backend, T, (S, P), -1; region = 2:2)
   pS = KAPlan(backend, T, (S, P), -1; region = 1:1)
-  # W_N^m = thi[m ÷ W + 1] · tlo[m % W + 1] with W ≈ √N: two small tables, computed in double
+  # W_N^m = thi[m ÷ W + 1] · tlo[m % W + 1] with W ≈ √N: two small tables (see cpi)
   W = isqrt(N) + 1
-  tlo = todevice(backend, [Complex{T}(cispi(-2r / N)) for r in 0:W-1])
-  thi = todevice(backend, [Complex{T}(cispi(-2q * W / N)) for q in 0:N ÷ W + 1])
+  tlo = todevice(backend, table(T) do; [cpi(T, -2r, N) for r in 0:W-1]; end)
+  thi = todevice(backend, table(T) do; [cpi(T, -2q * W, N) for q in 0:N ÷ W + 1]; end)
   KAFourStep{T,typeof(backend)}(N, P, S, W, pP, pS, tlo, thi, devzeros(backend, Complex{T}, (S, P)),
                                 devzeros(backend, Complex{T}, (S, P)), backend)
 end
@@ -664,8 +664,8 @@ function KAR2RPlan(backend, ::Type{T}, sz::NTuple{N,Int}, kinds, region) where {
       # DCT-IV/DST-IV of even length: complex backward DFT of n/2 between element-wise twiddles,
       # all in the DFT's passes (pass_kernel's rhook 6/7)
       M = n ÷ 2
-      pre = todevice(backend, [Complex{T}(cispi(j / n)) for j in 0:M-1])
-      post = todevice(backend, [Complex{T}(cispi((4j + 1) / (4n))) for j in 0:M-1])
+      pre = todevice(backend, table(T) do; [cpi(T, j, n) for j in 0:M-1]; end)
+      post = todevice(backend, table(T) do; [cpi(T, 4j + 1, 4n) for j in 0:M-1]; end)
       P = KAPlan(backend, T, setdim(sz, d, M), 1; region = d:d, rhook = k == FFTL.REDFT11 ? 6 : 7, rtab = (pre, post))
       if P.rhook != 0
         push!(dims, (:fused, Int(k), P))
@@ -675,15 +675,15 @@ function KAR2RPlan(backend, ::Type{T}, sz::NTuple{N,Int}, kinds, region) where {
     if k in (FFTL.REDFT10, FFTL.RODFT10, FFTL.REDFT01, FFTL.RODFT01) && iseven(n) && n >= 4
       M = n ÷ 2; hsz = setdim(sz, d, M)
       σ = k in (FFTL.REDFT10, FFTL.RODFT10) ? -1 : 1
-      w = todevice(backend, [Complex{T}(cispi(-2j / n)) for j in 0:M])
-      tw = todevice(backend, [Complex{T}(cispi(-j / (2n))) for j in 0:M])
+      w = todevice(backend, table(T) do; [cpi(T, -2j, n) for j in 0:M]; end)
+      tw = todevice(backend, table(T) do; [cpi(T, -j, 2n) for j in 0:M]; end)
       if σ > 0 && FFTL.factorize(M, KA_MAX_PRIME)[2] == 1
         # the whole DCT-III/DST-III in the line plan's passes (pass_kernel's rhook 4/5):
         # C_K = P_K (y_K - i y_(n-K)) + Q_K (y_(M-K) + i y_(M+K)) with a_k = conj(t_k)/2,
         # P_K = a_K (2 + 2i conj w_K), Q_K = conj(a_(M-K)) (2 - 2i conj w_K)
-        tk(j) = cispi(-j / (2n)); wk(j) = cispi(-2j / n)
-        Pt = todevice(backend, [Complex{T}(conj(tk(j)) / 2 * (2 + 2im * conj(wk(j)))) for j in 0:M-1])
-        Qt = todevice(backend, [Complex{T}(tk(M - j) / 2 * (2 - 2im * conj(wk(j)))) for j in 0:M-1])
+        tk(j) = cpi(T, -j, 2n); wk(j) = cpi(T, -2j, n)
+        Pt = todevice(backend, table(T) do; [conj(tk(j)) / 2 * (2 + 2im * conj(wk(j))) for j in 0:M-1]; end)
+        Qt = todevice(backend, table(T) do; [tk(M - j) / 2 * (2 - 2im * conj(wk(j))) for j in 0:M-1]; end)
         P = KAPlan(backend, T, hsz, 1; region = d:d, rhook = k == FFTL.REDFT01 ? 4 : 5, rtab = (Pt, Qt))
         if P.rhook != 0
           push!(dims, (:fused, Int(k), P))
@@ -714,7 +714,7 @@ function KAR2RPlan(backend, ::Type{T}, sz::NTuple{N,Int}, kinds, region) where {
     if k in (FFTL.REDFT10, FFTL.RODFT10) && isodd(n) && n >= 3
       L = prod(sz) ÷ n; P = cld(L, 2); S1 = prod(sz[1:d-1]; init = 1) == 1
       zsz = L == 1 ? (n,) : S1 ? (n, P) : (P, n)   # a single line: 1-D, as in KARealPlan
-      tw = todevice(backend, [Complex{T}(cispi(-j / (2n))) for j in 0:n-1])
+      tw = todevice(backend, table(T) do; [cpi(T, -j, 2n) for j in 0:n-1]; end)
       rp = (k == FFTL.RODFT10 ? :dst2 : :dct2, prod(sz[1:d-1]; init = 1), n, L, N)
       push!(dims, (:dct2o, Int(k), KAPlan(backend, T, zsz, -1; region = S1 ? 1 : 2, rpack = rp), tw,
                    devzeros(backend, Complex{T}, zsz), devzeros(backend, Complex{T}, zsz)))
@@ -806,9 +806,9 @@ function AbstractFFTs.plan_inv(p::KAR2RPlan{T}) where {T}
   AbstractFFTs.ScaledPlan(KAR2RPlan(p.backend, T, p.sz, map(FFTL.inverse_kind, p.kinds), p.region), inv(T(s)))
 end
 
-FFTL.plan_ka_rfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims), buffers = true) where {T<:FFTL.FFTLFloat} =
-  KARealPlan(backend, T, Tuple(Int.(dims)), -1; region, buffers)
-FFTL.plan_ka_brfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims), buffers = true) where {T<:FFTL.FFTLFloat} =
-  KARealPlan(backend, T, Tuple(Int.(dims)), 1; region, buffers)
-FFTL.plan_ka_r2r(backend, ::Type{T}, dims::Tuple, kinds; region = 1:length(dims)) where {T<:FFTL.FFTLFloat} =
-  KAR2RPlan(backend, T, Tuple(Int.(dims)), kinds, region)
+FFTL.plan_ka_rfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims), buffers = true) where {T<:AbstractFloat} =
+  KARealPlan(backend, check_eltype(T), Tuple(Int.(dims)), -1; region, buffers)
+FFTL.plan_ka_brfft(backend, ::Type{T}, dims::Tuple; region = 1:length(dims), buffers = true) where {T<:AbstractFloat} =
+  KARealPlan(backend, check_eltype(T), Tuple(Int.(dims)), 1; region, buffers)
+FFTL.plan_ka_r2r(backend, ::Type{T}, dims::Tuple, kinds; region = 1:length(dims)) where {T<:AbstractFloat} =
+  KAR2RPlan(backend, check_eltype(T), Tuple(Int.(dims)), kinds, region)
